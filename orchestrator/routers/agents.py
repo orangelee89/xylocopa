@@ -52,8 +52,11 @@ from websocket import emit_task_update, emit_agent_update
 logger = logging.getLogger("orchestrator")
 
 _MODEL_TO_ALIAS = {
+    "claude-opus-4-8": "claude-opus-4-8",
+    "claude-opus-4-7": "claude-opus-4-7",
     "claude-opus-4-6": "opus",
     "claude-sonnet-4-6": "sonnet",
+    "claude-haiku-4-5-20251001": "haiku",
 }
 
 def _model_for_cli(model: str) -> str:
@@ -345,7 +348,7 @@ def _write_mcp_config(project_path: str):
 
     mcp_json_path = os.path.join(project_path, ".mcp.json")
     desired_entry = {
-        "command": "python3",
+        "command": os.path.join(xylocopa_root, ".venv", "bin", "python"),
         "args": [mcp_server_path],
     }
 
@@ -658,7 +661,10 @@ async def create_agent(body: AgentCreate, request: Request, db: Session = Depend
         # Build claude command (interactive mode — no -p)
         cmd_parts = [CLAUDE_BIN, "--session-id", pre_session_id,
                      "--output-format", "stream-json", "--verbose"]
-        if body.skip_permissions:
+        perm_mode = getattr(body, "permission_mode", None)
+        if perm_mode == "plan":
+            cmd_parts += ["--permission-mode", "plan"]
+        elif body.skip_permissions:
             cmd_parts.append("--dangerously-skip-permissions")
         if agent_model:
             cmd_parts += ["--model", _model_for_cli(agent_model)]
@@ -755,6 +761,7 @@ async def launch_tmux_agent(request: Request, db: Session = Depends(get_db)):
     effort = body.get("effort")
     worktree = body.get("worktree")
     skip_permissions = body.get("skip_permissions", True)
+    permission_mode = body.get("permission_mode")
     task_id = body.get("task_id")
 
     # Reject if too many agents are already queued for launch
@@ -817,7 +824,9 @@ async def launch_tmux_agent(request: Request, db: Session = Depends(get_db)):
     cmd_parts = [CLAUDE_BIN,
                   "--session-id", pre_session_id,
                   "--output-format", "stream-json", "--verbose"]
-    if skip_permissions:
+    if permission_mode == "plan":
+        cmd_parts += ["--permission-mode", "plan"]
+    elif skip_permissions:
         cmd_parts.append("--dangerously-skip-permissions")
     if model:
         cmd_parts += ["--model", _model_for_cli(model)]
@@ -2655,7 +2664,10 @@ async def resume_agent(agent_id: str, request: Request, db: Session = Depends(ge
 
             cmd_parts = [CLAUDE_BIN,
                           "--output-format", "stream-json", "--verbose"]
-            if agent.skip_permissions:
+            perm_mode = getattr(agent, "permission_mode", None)
+            if perm_mode == "plan":
+                cmd_parts += ["--permission-mode", "plan"]
+            elif agent.skip_permissions:
                 cmd_parts.append("--dangerously-skip-permissions")
             if agent.model:
                 cmd_parts += ["--model", _model_for_cli(agent.model)]
@@ -2810,6 +2822,26 @@ async def update_agent(agent_id: str, request: Request, db: Session = Depends(ge
         if len(name) > 200:
             raise HTTPException(status_code=400, detail="Name too long (max 200)")
         agent.name = name
+    if "permission_mode" in body:
+        pm = body["permission_mode"]
+        if pm in ("auto", "off", "plan", None):
+            agent.permission_mode = pm
+            agent.skip_permissions = (pm == "auto")
+    if "model" in body:
+        new_model = body["model"]
+        if new_model and new_model not in VALID_MODELS:
+            raise HTTPException(status_code=400, detail=f"Invalid model: {new_model}")
+        if new_model and new_model != agent.model and agent.tmux_pane:
+            from agent_dispatcher import send_tmux_keys, send_tmux_message, verify_tmux_pane
+            if verify_tmux_pane(agent.tmux_pane):
+                import time
+                alias = _model_for_cli(new_model)
+                send_tmux_keys(agent.tmux_pane, ["Escape"], inter_key_delay=0.1)
+                time.sleep(0.3)
+                send_tmux_message(agent.tmux_pane, f"/model {alias}")
+                time.sleep(0.5)
+                send_tmux_keys(agent.tmux_pane, ["Enter"], inter_key_delay=0.1)
+        agent.model = new_model
     if "muted" in body:
         agent.muted = bool(body["muted"])
     if "deferred_to" in body:

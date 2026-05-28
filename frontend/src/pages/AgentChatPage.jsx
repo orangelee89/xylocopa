@@ -68,7 +68,7 @@ import FileAttachments from "../components/FilePreview";
 import BookmarkNotePrompt from "../components/BookmarkNotePrompt";
 import ImageLightbox from "../components/ImageLightbox";
 import {
-  AGENT_STATUS_COLORS, AGENT_STATUS_TEXT_COLORS, modelDisplayName,
+  AGENT_STATUS_COLORS, AGENT_STATUS_TEXT_COLORS, modelDisplayName, MODEL_OPTIONS,
   POLL_ACTIVE_INTERVAL, POLL_IDLE_INTERVAL,
   COPY_TOAST_DURATION, ERROR_TOAST_DURATION, TOAST_DURATION,
   ESCAPE_COOLDOWN, LONG_PRESS_DELAY, DOUBLE_TAP_WINDOW,
@@ -777,7 +777,7 @@ function ProgressSuggestionsCard({ agentId, onApplied, onDiscarded }) {
                   value={edits[s.id] ?? s.content}
                   onChange={(e) => setEdits((prev) => ({ ...prev, [s.id]: e.target.value }))}
                   onBlur={() => setEditingId(null)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); setEditingId(null); } }}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); setEditingId(null); } }}
                   className="w-full bg-input border border-divider rounded px-2 py-1 text-sm text-body focus:outline-none focus:ring-1 focus:ring-amber-500/50 resize-y"
                 />
               ) : (
@@ -2293,7 +2293,7 @@ function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledRe
       if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); skillPickerRef.current.commit(); return; }
       if (e.key === "Escape") { e.preventDefault(); setSkillsDismissed(true); return; }
     }
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
@@ -4372,9 +4372,47 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
                 </span>
               )}
               {agent.worktree && <WorktreePill name={agent.worktree} padY="py-0.5" />}
-              {agent.skip_permissions && (
-                <span className="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-500 dark:text-amber-400">
-                  Auto
+              <button
+                type="button"
+                onClick={async () => {
+                  const modes = ["auto", "off", "plan"];
+                  const cur = agent.permission_mode || (agent.skip_permissions ? "auto" : "off");
+                  const next = modes[(modes.indexOf(cur) + 1) % modes.length];
+                  try {
+                    await updateAgent(agent.id, { permission_mode: next });
+                    setAgent(prev => ({ ...prev, permission_mode: next, skip_permissions: next === "auto" }));
+                  } catch {}
+                }}
+                className={`shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded-full cursor-pointer active:scale-90 transition-all ${
+                  (agent.permission_mode === "plan") ? "bg-cyan-500/15 text-cyan-500 dark:text-cyan-400"
+                  : (agent.permission_mode === "auto" || (!agent.permission_mode && agent.skip_permissions)) ? "bg-amber-500/15 text-amber-500 dark:text-amber-400"
+                  : "bg-elevated text-faint"
+                }`}
+              >
+                {(agent.permission_mode === "plan") ? "Plan" : (agent.permission_mode === "auto" || (!agent.permission_mode && agent.skip_permissions)) ? "Auto" : "Off"}
+              </button>
+              {agent.model && (
+                <span className="shrink-0 relative">
+                  <select
+                    className="appearance-none text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-elevated text-dim cursor-pointer hover:bg-hover border-none outline-none pr-4"
+                    value={agent.model}
+                    onChange={async (e) => {
+                      const newModel = e.target.value;
+                      if (newModel !== agent.model) {
+                        try { await updateAgent(agent.id, { model: newModel }); } catch (err) { console.error("model switch failed", err); }
+                      }
+                    }}
+                  >
+                    {MODEL_OPTIONS.map((m) => (
+                      <option key={m.value} value={m.value}>{m.label}</option>
+                    ))}
+                  </select>
+                  <span className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 text-[8px] text-dim">▾</span>
+                </span>
+              )}
+              {agent.effort && (
+                <span className="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-elevated text-dim">
+                  {agent.effort}
                 </span>
               )}
               {agent.task_id && (
