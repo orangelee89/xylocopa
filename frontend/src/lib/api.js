@@ -375,10 +375,15 @@ export const fetchDisplayPreSent = (agentId) =>
   request(`/api/agents/${agentId}/display/pre-sent`);
 export const wakeSync = (agentId) =>
   request(`/api/agents/${agentId}/wake-sync`, { method: "POST" });
-export const sendMessage = (agentId, content, { scheduled_at = null } = {}) =>
+export const sendMessage = (agentId, content, { scheduled_at = null, btw = false } = {}) =>
   request(`/api/agents/${agentId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ content, scheduled_at }),
+    body: JSON.stringify({ content, scheduled_at, btw }),
+  });
+export const forkAgent = (agentId, prompt = "") =>
+  request(`/api/agents/${agentId}/fork`, {
+    method: "POST",
+    body: JSON.stringify({ prompt }),
   });
 export const markAgentRead = (agentId) =>
   request(`/api/agents/${agentId}/read`, { method: "PUT" });

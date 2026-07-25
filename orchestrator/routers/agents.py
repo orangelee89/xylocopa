@@ -30,7 +30,7 @@ from schemas import (
     AgentBrief, AgentCreate, AgentInsightSuggestionOut, AgentOut,
     DisplayEntry, PreSentDisplayResponse, SentDisplayResponse,
     MessageOut, MessageSearchResponse, MessageSearchResult,
-    SendMessage, UpdateMessage,
+    ForkAgent, SendMessage, UpdateMessage,
 )
 from route_helpers import (
     check_project_capacity, compute_successor_id,
@@ -2800,6 +2800,124 @@ async def resume_agent(agent_id: str, request: Request, db: Session = Depends(ge
     return agent
 
 
+@router.post("/api/agents/{agent_id}/fork")
+async def fork_agent(
+    agent_id: str,
+    body: ForkAgent,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Fork an agent's conversation into a new agent.
+
+    Reads recent context from the parent agent's display file,
+    creates a new task with that context + the user's focus prompt,
+    and dispatches it immediately.
+    """
+    agent = db.get(Agent, agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    project = db.get(Project, agent.project)
+    if not project:
+        raise HTTPException(status_code=400, detail="Project not found")
+
+    # Read recent conversation from display file for context
+    context_lines = []
+    display_path = os.path.join(DISPLAY_DIR, f"{agent_id}.jsonl")
+    if os.path.isfile(display_path):
+        with open(display_path, "r", encoding="utf-8") as f:
+            all_lines = f.readlines()
+        seen_ids = {}
+        for line in all_lines:
+            try:
+                entry = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            eid = entry.get("id")
+            if not eid or not entry.get("seq"):
+                continue
+            if entry.get("_deleted"):
+                seen_ids.pop(eid, None)
+                continue
+            role = entry.get("role", "")
+            if role in ("USER", "AGENT"):
+                seen_ids[eid] = entry
+        recent = list(seen_ids.values())[-10:]
+        for entry in recent:
+            role = "User" if entry.get("role") == "USER" else "Agent"
+            content = (entry.get("content") or "")[:1000]
+            context_lines.append(f"[{role}]: {content}")
+
+    context_block = "\n".join(context_lines) if context_lines else "(no recent messages)"
+
+    fork_prompt = f"""This is a fork from agent {agent_id} (session {agent.session_id or 'unknown'}).
+
+## Recent conversation context from parent:
+{context_block}
+
+## Focus for this fork:
+{body.prompt or '(continue from parent context)'}"""
+
+    # Create task
+    import re
+    title = f"Fork: {body.prompt[:80]}" if body.prompt else f"Fork from {agent_id[:8]}"
+    title = re.sub(r"\s+", " ", title).strip()
+
+    task = Task(
+        title=title,
+        description=fork_prompt,
+        project_name=agent.project,
+        model=agent.model,
+        effort=agent.effort,
+        priority=0,
+        skip_permissions=agent.skip_permissions,
+        permission_mode=agent.permission_mode or "auto",
+        use_worktree=True,
+        use_tmux=True,
+        status=TaskStatus.INBOX,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    asyncio.ensure_future(emit_task_update(
+        task.id, task.status.value, task.project_name or "",
+        title=task.title,
+    ))
+
+    # Dispatch: create agent in tmux
+    _check_project_capacity(db, task.project_name)
+    ad = getattr(request.app.state, "agent_dispatcher", None)
+
+    from routers.tasks import _dispatch_task_tmux
+    new_agent_id = await _dispatch_task_tmux(db, task, project, ad)
+    if not new_agent_id:
+        raise HTTPException(status_code=500, detail="Failed to create agent for fork")
+
+    from task_state import can_transition
+    if can_transition(task.status, TaskStatus.EXECUTING):
+        db.query(Task).filter(Task.id == task.id).update({
+            "status": TaskStatus.EXECUTING,
+            "agent_id": new_agent_id,
+            "started_at": _utcnow(),
+        }, synchronize_session="fetch")
+        db.commit()
+        db.refresh(task)
+    asyncio.ensure_future(emit_task_update(
+        task.id, task.status.value, task.project_name or "",
+        title=task.title, agent_id=new_agent_id,
+    ))
+
+    logger.info(
+        "Forked agent %s → task %s (agent %s)",
+        agent_id[:8], task.id, new_agent_id,
+    )
+    return {
+        "task_id": task.id,
+        "agent_id": new_agent_id,
+        "parent_agent_id": agent_id,
+    }
+
+
 @router.put("/api/agents/read-all")
 async def mark_all_agents_read(db: Session = Depends(get_db)):
     """Mark all agents as read (reset unread count for every agent)."""
@@ -3171,6 +3289,44 @@ async def send_agent_message(
                     agent.tmux_pane = None
                 db.commit()
                 has_tmux = False
+
+    # --- btw: mid-turn injection — bypass queue, send directly to tmux ---
+    if body.btw:
+        if not has_tmux:
+            raise HTTPException(status_code=400, detail="No tmux pane available for btw injection")
+        if agent.status != AgentStatus.EXECUTING:
+            raise HTTPException(status_code=400, detail="btw only works while agent is executing")
+
+        from agent_dispatcher import send_btw_tmux
+        msg_id = _allocate_message_id()
+        ok = send_btw_tmux(agent.tmux_pane, body.content)
+        if not ok:
+            raise HTTPException(status_code=500, detail="Failed to inject btw message via tmux")
+
+        ad = getattr(request.app.state, "agent_dispatcher", None)
+        project = db.get(Project, agent.project)
+
+        entry = {
+            "id": msg_id,
+            "role": "USER",
+            "content": body.content,
+            "source": "btw",
+            "status": "queued",
+            "created_at": _utcnow().isoformat(),
+            "scheduled_at": None,
+            "metadata": {"btw": True},
+        }
+
+        from display_writer import pre_sent_create
+        from websocket import emit_pre_sent_created
+        pre_sent_create(agent.id, entry)
+        asyncio.ensure_future(emit_pre_sent_created(agent.id, msg_id))
+
+        if ad:
+            ad._promote_pre_sent_to_sent(db, agent, entry)
+
+        logger.info("btw message %s injected for agent %s", msg_id[:8], agent.id[:8])
+        return _synthetic_message_out(agent.id, entry)
 
     # Build the pre-sent entry.
     project = db.get(Project, agent.project)

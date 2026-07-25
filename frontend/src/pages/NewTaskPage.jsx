@@ -32,9 +32,10 @@ const WT_PICKER = [
   { value: true, label: "On" },
   { value: false, label: "Off" },
 ];
-const AUTO_PICKER = [
-  { value: true, label: "On" },
-  { value: false, label: "Off" },
+const PERM_PICKER = [
+  { value: "auto", label: "Auto" },
+  { value: "off", label: "Off" },
+  { value: "plan", label: "Plan" },
 ];
 
 export default function NewTaskPage({ embedded = false, onClose, contextPath }) {
@@ -47,8 +48,8 @@ export default function NewTaskPage({ embedded = false, onClose, contextPath }) 
   const [model, setModel, clearModel] = useDraft("new-task:model", MODEL_OPTIONS[0].value);
   const [effort, setEffort, clearEffort] = useDraft("new-task:effort", "xhigh");
   const [priority, setPriority] = useState(0);
-  const [skipPermissions, setSkipPermissions] = useState(() => {
-    try { return localStorage.getItem("pref:skipPermissions") !== "false"; } catch { return true; }
+  const [permMode, setPermMode] = useState(() => {
+    try { return localStorage.getItem("pref:permMode") || "auto"; } catch { return "auto"; }
   });
   const [worktree, setWorktree] = useState(() => {
     try { const v = localStorage.getItem("pref:worktree"); return v !== null ? (v === "" ? null : v) : "auto"; } catch { return "auto"; }
@@ -343,7 +344,8 @@ export default function NewTaskPage({ embedded = false, onClose, contextPath }) 
           priority,
           model: model || undefined,
           effort: effort || undefined,
-          skip_permissions: skipPermissions,
+          skip_permissions: permMode === "auto",
+          permission_mode: permMode,
           sync_mode: false,
           use_worktree: !!worktree,
           use_tmux: true,
@@ -393,7 +395,8 @@ export default function NewTaskPage({ embedded = false, onClose, contextPath }) 
         priority,
         model: model || undefined,
         effort: effort || undefined,
-        skip_permissions: skipPermissions,
+        skip_permissions: permMode === "auto",
+          permission_mode: permMode,
         sync_mode: false,
         use_worktree: !!worktree,
         use_tmux: true,
@@ -439,7 +442,8 @@ export default function NewTaskPage({ embedded = false, onClose, contextPath }) 
       priority,
       model: model || undefined,
       effort: effort || undefined,
-      skip_permissions: skipPermissions,
+      skip_permissions: permMode === "auto",
+          permission_mode: permMode,
       use_worktree: !!worktree,
       use_tmux: true,
       auto_dispatch: false,
@@ -616,14 +620,14 @@ export default function NewTaskPage({ embedded = false, onClose, contextPath }) 
                     Worktree
                   </span>
                 </TagPicker>
-                <TagPicker options={AUTO_PICKER} value={skipPermissions} placement="top" onSelect={(v) => {
-                  setSkipPermissions(v);
-                  try { localStorage.setItem("pref:skipPermissions", String(v)); } catch {}
+                <TagPicker options={PERM_PICKER} value={permMode} placement="top" onSelect={(v) => {
+                  setPermMode(v);
+                  try { localStorage.setItem("pref:permMode", v); } catch {}
                 }}
                   className={`text-[11px] font-medium px-1.5 py-0.5 rounded-full cursor-pointer active:scale-90 transition-all ${
-                    skipPermissions ? "bg-amber-500/15 text-amber-500 dark:text-amber-400" : "bg-elevated text-faint"
+                    permMode === "auto" ? "bg-amber-500/15 text-amber-500 dark:text-amber-400" : permMode === "plan" ? "bg-cyan-500/15 text-cyan-500 dark:text-cyan-400" : "bg-elevated text-faint"
                   }`}>
-                  Auto
+                  {permMode === "auto" ? "Auto" : permMode === "plan" ? "Plan" : "Off"}
                 </TagPicker>
                 <TagPicker options={MODEL_PICKER} value={model} onSelect={setModel} placement="top"
                   className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-elevated text-dim cursor-pointer active:scale-90 transition-transform">

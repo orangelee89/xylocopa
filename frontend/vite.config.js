@@ -102,19 +102,19 @@ export default defineConfig({
               cacheableResponse: { statuses: [0, 200] },
             },
           },
-          // Thumbnails — cached aggressively (small files, rarely change)
+          // Thumbnails — revalidate in background so updated images show fresh
           {
             urlPattern: /\.thumb\.jpg$/,
-            handler: 'CacheFirst',
+            handler: 'StaleWhileRevalidate',
             options: {
               cacheName: 'thumbnail-cache',
               expiration: { maxEntries: 200, maxAgeSeconds: 7 * 24 * 60 * 60 },
             },
           },
-          // Image thumbnails — cached aggressively (small JPEG, rarely change)
+          // Image thumbnails — revalidate in background
           {
             urlPattern: /\/api\/thumbs\//,
-            handler: 'CacheFirst',
+            handler: 'StaleWhileRevalidate',
             options: {
               cacheName: 'thumbnail-cache',
               expiration: { maxEntries: 500, maxAgeSeconds: 7 * 24 * 60 * 60 },
@@ -169,8 +169,8 @@ export default defineConfig({
       port: 3000,
     },
     proxy: {
-      '/api': 'http://localhost:8080',
-      '/ws': { target: 'ws://localhost:8080', ws: true },
+      '/api': 'http://localhost:1272',
+      '/ws': { target: 'ws://localhost:1272', ws: true },
     },
   },
   preview: {
@@ -178,10 +178,10 @@ export default defineConfig({
     // Mirrors `server` but without the HMR block.
     https: httpsConfig,
     host: '0.0.0.0',
-    port: 3000,
+    port: 5844,
     proxy: {
-      '/api': 'http://localhost:8080',
-      '/ws': { target: 'ws://localhost:8080', ws: true },
+      '/api': 'http://localhost:1272',
+      '/ws': { target: 'ws://localhost:1272', ws: true },
     },
   },
   optimizeDeps: {

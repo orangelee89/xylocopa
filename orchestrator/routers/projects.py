@@ -113,7 +113,7 @@ def ensure_internal_project(db: Session) -> Project:
     desired_mcp = {
         "mcpServers": {
             "xylocopa": {
-                "command": "python3",
+                "command": os.path.join(_PROJECT_ROOT, ".venv", "bin", "python"),
                 "args": [mcp_server_abs],
             }
         }

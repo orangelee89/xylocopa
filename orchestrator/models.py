@@ -86,6 +86,7 @@ class Task(Base):
     model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     effort: Mapped[str | None] = mapped_column(String(10), nullable=True)
     skip_permissions: Mapped[bool] = mapped_column(Boolean, default=True)
+    permission_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     sync_mode: Mapped[bool] = mapped_column(Boolean, default=False)
     use_worktree: Mapped[bool] = mapped_column(Boolean, default=True)
     use_tmux: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -134,6 +135,7 @@ class Agent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     timeout_seconds: Mapped[int] = mapped_column(Integer, default=1800)
     skip_permissions: Mapped[bool] = mapped_column(Boolean, default=True)
+    permission_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     muted: Mapped[bool] = mapped_column(Boolean, default=False)
     deferred_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     parent_id: Mapped[str | None] = mapped_column(

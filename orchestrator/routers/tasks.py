@@ -162,6 +162,7 @@ async def _dispatch_task_tmux(db: Session, task: Task, proj: Project, ad) -> str
         task.worktree_name = worktree
         task.branch_name = task.branch_name or f"worktree-{worktree}"
     skip_permissions = getattr(task, "skip_permissions", True)
+    permission_mode = getattr(task, "permission_mode", None)
 
     # Get existing tmux session names for collision check
     try:
@@ -193,7 +194,9 @@ async def _dispatch_task_tmux(db: Session, task: Task, proj: Project, ad) -> str
     # Build claude command (interactive mode)
     cmd_parts = [CLAUDE_BIN, "--session-id", pre_session_id,
                  "--output-format", "stream-json", "--verbose"]
-    if skip_permissions:
+    if permission_mode == "plan":
+        cmd_parts += ["--permission-mode", "plan"]
+    elif skip_permissions:
         cmd_parts.append("--dangerously-skip-permissions")
     if model:
         from routers.agents import _model_for_cli
@@ -226,6 +229,7 @@ async def _dispatch_task_tmux(db: Session, task: Task, proj: Project, ad) -> str
         effort=effort,
         worktree=worktree if worktree else None,
         skip_permissions=skip_permissions,
+        permission_mode=permission_mode,
         task_id=task.id,
         muted=False,
         last_message_preview=f"Task: {task.title[:80]}",
@@ -327,6 +331,7 @@ async def create_task_v2(body: TaskCreate, db: Session = Depends(get_db)):
         effort=body.effort,
         priority=body.priority,
         skip_permissions=body.skip_permissions,
+        permission_mode=getattr(body, "permission_mode", None),
         sync_mode=body.sync_mode,
         use_worktree=body.use_worktree,
         use_tmux=body.use_tmux,

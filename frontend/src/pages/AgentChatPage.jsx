@@ -34,6 +34,7 @@ import {
   deleteBookmark,
   fetchProjectBookmarks,
   clog,
+  forkAgent,
 } from "../lib/api";
 import ProjectFileModal from "../components/ProjectFileModal";
 import FloatingTaskCard from "../components/FloatingTaskCard";
@@ -1944,7 +1945,7 @@ import SkillPickerPanel from "../components/SkillPickerPanel";
 
 // --- Chat Input ---
 
-function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledReason, isBusy, tmuxMode, onEscape, escapeUrgent, escapeAvailable = true, escapeDisabled = false, scrollButton, kbOpen = false }) {
+function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledReason, isBusy, isBtw, tmuxMode, onEscape, escapeUrgent, escapeAvailable = true, escapeDisabled = false, scrollButton, kbOpen = false }) {
   const [text, setText] = useDraft(agentId ? `chat:${agentId}` : null, "");
   const [showPicker, setShowPicker] = useState(false);
   const [skillsDismissed, setSkillsDismissed] = useState(false);
@@ -2132,13 +2133,13 @@ function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledRe
     if (attachments.some((a) => a.error)) return;
     const uploaded = attachments.filter((a) => a.uploadedPath);
     if (!text.trim() && uploaded.length === 0) return;
-    if (disabled && !isBusy) return;
+    if (disabled && !isBusy && !isBtw) return;
     const msg = buildMessageText(text.trim(), uploaded);
     setText("");
     clearAttachments();
     pendingSendRef.current = null;
     await onSend(msg);
-  }, [text, attachments, disabled, isBusy, onSend, setText, buildMessageText, clearAttachments]);
+  }, [text, attachments, disabled, isBusy, isBtw, onSend, setText, buildMessageText, clearAttachments]);
 
   const handleSchedule = useCallback(async (scheduledAt) => {
     const uploading = attachments.some((a) => a.uploading);
@@ -2310,11 +2311,11 @@ function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledRe
     }
   };
 
-  const canType = !disabled || isBusy;
+  const canType = !disabled || isBusy || isBtw;
   const anyUploading = attachments.some((a) => a.uploading);
   const anyFailed = attachments.some((a) => a.error);
   const hasContent = text.trim() || attachments.some((a) => a.uploadedPath);
-  const sendDisabled = (disabled && !isBusy) || !hasContent || anyUploading || anyFailed;
+  const sendDisabled = (disabled && !isBusy && !isBtw) || !hasContent || anyUploading || anyFailed;
 
   // No-op: keyboard dismiss handled by App-level focusout micro-scroll
   const handleBlur = useCallback(() => {}, []);
@@ -2347,7 +2348,7 @@ function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledRe
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           onBlur={handleBlur}
-          placeholder={tmuxMode ? "Send via tmux..." : isBusy ? "Send (queued until ready)..." : disabled ? disabledReason : "Type a message..."}
+          placeholder={tmuxMode ? "Send via tmux..." : isBtw ? "btw — inject mid-turn..." : isBusy ? "Send (queued until ready)..." : disabled ? disabledReason : "Type a message..."}
           disabled={!canType}
           rows={2}
           className="w-full min-h-[48px] max-h-[180px] rounded-xl bg-transparent px-3 py-2 text-sm text-heading placeholder-hint resize-none focus:outline-none transition-colors disabled:opacity-50"
@@ -2479,20 +2480,29 @@ function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledRe
               />
             )}
           </div>
-          {/* Send button */}
+          {/* Send button — orange for btw injection, cyan for normal */}
           <button
             type="button"
             onClick={handleSend}
             disabled={sendDisabled}
+            title={isBtw ? "btw — inject into current turn" : "Send message"}
             className={`shrink-0 w-10 h-10 rounded-full flex items-center justify-center transition-colors ${
               sendDisabled
                 ? "bg-elevated text-dim cursor-not-allowed"
-                : "bg-cyan-500 hover:bg-cyan-400 text-white"
+                : isBtw
+                  ? "bg-orange-500 hover:bg-orange-400 text-white"
+                  : "bg-cyan-500 hover:bg-cyan-400 text-white"
             }`}
           >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M6 12L3.269 3.126A59.768 59.768 0 0121.485 12 59.77 59.77 0 013.27 20.876L5.999 12zm0 0h7.5" />
-            </svg>
+            {isBtw ? (
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+              </svg>
+            ) : (
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 12L3.269 3.126A59.768 59.768 0 0121.485 12 59.77 59.77 0 013.27 20.876L5.999 12zm0 0h7.5" />
+              </svg>
+            )}
           </button>
         </div>
       </div>
@@ -2603,6 +2613,9 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
   }, []);
   const [showStopConfirm, setShowStopConfirm] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [showForkDialog, setShowForkDialog] = useState(false);
+  const [forkPrompt, setForkPrompt] = useState("");
+  const [forking, setForking] = useState(false);
   const [generateSummary, setGenerateSummary] = useState(false);
   const [taskOutcome, setTaskOutcome] = useState("complete"); // "complete" | "incomplete" | "drop"
   const [incompleteReason, setIncompleteReason] = useState("");
@@ -3982,12 +3995,13 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
     setEditingName(false);
   };
 
-  // Send message — backend decides tmux-immediate (QUEUED) vs PENDING
+  // Send message — btw injection when executing, otherwise normal queue
   const handleSend = async (content) => {
     try {
       setActiveTool(null);
       setToolStartTime(null);
-      await sendMessage(id, content);
+      const isBtw = agent?.status === "EXECUTING" && !!agent?.tmux_pane;
+      await sendMessage(id, content, { btw: isBtw });
       refreshMessages();
     } catch (err) {
       setFailedMessages((prev) => [...prev, {
@@ -4101,6 +4115,23 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
   };
 
   // Resume agent — always uses tmux
+  const handleFork = async () => {
+    setForking(true);
+    try {
+      const result = await forkAgent(id, forkPrompt);
+      showToast("Forked! Opening new agent...");
+      setShowForkDialog(false);
+      setForkPrompt("");
+      if (result.agent_id) {
+        navigate(`/agents/${result.agent_id}`, { state: forwardState(location) });
+      }
+    } catch (err) {
+      showToast("Fork failed: " + err.message, "error");
+    } finally {
+      setForking(false);
+    }
+  };
+
   const handleResume = async () => {
     setResuming(true);
     try {
@@ -4333,6 +4364,18 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
                     Stop
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowForkDialog(true)}
+                  title="Fork conversation into new agent"
+                  className="px-2 py-0.5 flex items-center gap-0.5 rounded-full text-[10px] font-medium bg-violet-500/15 text-violet-500 dark:text-violet-400 transition-colors hover:bg-violet-500/25"
+                >
+                  <svg className="w-2.5 h-2.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                  </svg>
+                  Fork
+                </button>
 
                 <ContextUsagePill usage={contextUsage} agentId={id} />
 
@@ -4927,6 +4970,7 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
         disabled={isStarting || isStopped || isError}
         disabledReason={disabledReason}
         isBusy={!hasTmux && isExecuting}
+        isBtw={isExecuting && !!agent?.tmux_pane}
         tmuxMode={hasTmux}
         onEscape={hasTmuxPane ? async () => {
           try {
@@ -4970,6 +5014,47 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
         ) : null}
         kbOpen={kbOpen}
       />
+
+      {/* Fork dialog */}
+      {showForkDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="bg-surface rounded-2xl p-6 max-w-sm w-full space-y-4 shadow-card">
+            <h3 className="text-heading font-semibold text-base">Fork Conversation</h3>
+            <p className="text-sm text-body">Create a new agent with context from this conversation.</p>
+            <textarea
+              value={forkPrompt}
+              onChange={(e) => setForkPrompt(e.target.value)}
+              placeholder="What should this fork focus on? (optional)"
+              rows={3}
+              className="w-full rounded-lg border border-divider bg-input px-3 py-2 text-sm text-heading placeholder-hint resize-none focus:outline-none focus:ring-1 focus:ring-violet-500"
+              autoFocus
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !forking) {
+                  e.preventDefault();
+                  handleFork();
+                }
+              }}
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => { setShowForkDialog(false); setForkPrompt(""); }}
+                className="px-4 py-2 rounded-lg text-sm text-body hover:bg-elevated transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={forking}
+                onClick={handleFork}
+                className="px-4 py-2 rounded-lg text-sm font-medium bg-violet-600 hover:bg-violet-500 text-white transition-colors disabled:opacity-50"
+              >
+                {forking ? "Forking..." : "Fork"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Stop confirmation modal */}
       {showStopConfirm && (

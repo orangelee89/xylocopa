@@ -1645,6 +1645,59 @@ def send_tmux_message(pane_id: str, text: str) -> bool:
         return False
 
 
+def send_btw_tmux(pane_id: str, text: str) -> bool:
+    """Inject a btw message into a tmux pane mid-turn.
+
+    Unlike send_tmux_message, this does NOT send End/C-u first — during
+    EXECUTING the TUI input is empty and those keys would confuse the
+    Ink renderer. Just types the text and presses Enter, mimicking what
+    a user does when they type btw in the CLI.
+    """
+    import time
+
+    try:
+        is_short = len(text) < 200 and "\n" not in text
+
+        if is_short:
+            r = _sp.run(
+                ["tmux", "send-keys", "-t", pane_id, "-l", "--", text],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                logger.warning("btw send-keys -l failed: %s", r.stderr)
+                return False
+            time.sleep(0.05)
+        else:
+            r = _sp.run(
+                ["tmux", "load-buffer", "-"],
+                input=text, capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                logger.warning("btw load-buffer failed: %s", r.stderr)
+                return False
+            r = _sp.run(
+                ["tmux", "paste-buffer", "-t", pane_id, "-p"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                logger.warning("btw paste-buffer failed: %s", r.stderr)
+                return False
+            time.sleep(0.15)
+
+        r = _sp.run(
+            ["tmux", "send-keys", "-t", pane_id, "Enter"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode != 0:
+            logger.warning("btw send-keys Enter failed: %s", r.stderr)
+            return False
+
+        return True
+    except (_sp.TimeoutExpired, FileNotFoundError, OSError) as e:
+        logger.warning("btw tmux send failed: %s", e)
+        return False
+
+
 def send_tmux_keys(pane_id: str, keys: list[str], inter_key_delay: float = 0.2) -> bool:
     """Send raw key names to a tmux pane (e.g., 'Down', 'Enter').
 
