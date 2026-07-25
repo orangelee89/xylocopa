@@ -153,6 +153,21 @@ def _notify_interactive(ad, agent, new_turns):
         ad._bump_unread_and_notify_interactive(agent.id, body)
 
 
+def _is_unimported_turn(role: str, kind: str | None) -> bool:
+    """True for JSONL turns the import loop intentionally never writes to
+    the DB (currently: slash_signal user turns — CC's /command markers,
+    skipped since 93ca3330 to avoid duplicate "/compact" bubbles).
+
+    Every drift audit (sync_full_scan's missing_in_db, the realtime drift
+    snapshot in sync_import_new_turns) MUST exclude these turns via this
+    same predicate. An asymmetry leaves them permanently "missing in DB",
+    so every full scan treats them as real drift and rewinds the pointer —
+    replaying history through the status-signal accumulator (the
+    auto-compact → spurious IDLE incident, 2026-06-03).
+    """
+    return role == "user" and kind == "slash_signal"
+
+
 def _infer_status_from_signals(
     db,
     ctx: SyncContext,
@@ -680,6 +695,14 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
         _deferred_updates: list[str] = []
         _pending_inserts: list[Message] = []
         _queued_uuids: set[str] = set()
+        # Batch indices of turns that were UUID-dedup'd against rows already
+        # in the DB — i.e. replayed history (pointer rewind / full-scan drift
+        # repair), not live events. The status-signal accumulator below must
+        # skip these: counting a replayed stop_hook flipped EXECUTING→IDLE
+        # mid-task and re-fired stop-hook ops (the auto-compact spurious-IDLE
+        # incident). Indexed by batch position, not uuid, so a live turn that
+        # shares a uuid with a same-batch duplicate is still counted.
+        _replayed_idx: set[int] = set()
         for i, (role, content, *rest) in enumerate(new_turns):
             seq = ctx.last_turn_count + i
             meta = rest[0] if rest else None
@@ -691,22 +714,30 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
             logger.debug("Agent %s: processing turn %d: role=%s kind=%s uuid=%s content_len=%d",
                          ctx.agent_id[:8], seq, role, kind, jsonl_uuid, len(content or ""))
 
-            if role == "user" and kind == "slash_signal":
+            if _is_unimported_turn(role, kind):
                 _drift_skipped_other_role.append((seq, role))
                 continue
 
-            # In-memory dedup for same-batch duplicates
+            # In-memory dedup for same-batch duplicates — the first
+            # occurrence carries the signal, the duplicate doesn't.
             if jsonl_uuid and jsonl_uuid in _queued_uuids:
                 _drift_skipped_dedup.append((seq, role, kind, jsonl_uuid))
+                _replayed_idx.add(i)
                 continue
 
             if role == "user":
+                _deferred_before = len(_deferred_updates)
                 msg = _promote_or_create_user_msg(
                     db, ctx, content, jsonl_uuid, seq, meta, kind, jsonl_ts,
                     deferred_updates=_deferred_updates,
                 )
                 if msg is None:
                     _drift_skipped_dedup.append((seq, role, kind, jsonl_uuid))
+                    # A sent→delivered promotion (deferred_updates grew) is a
+                    # live delivery event and keeps its signal; a plain UUID
+                    # dedup is replayed history.
+                    if len(_deferred_updates) == _deferred_before:
+                        _replayed_idx.add(i)
                     continue
 
             elif role == "assistant":
@@ -715,6 +746,7 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
                 )
                 if msg is None:
                     _drift_skipped_dedup.append((seq, role, kind, jsonl_uuid))
+                    _replayed_idx.add(i)
                     continue
 
             elif role == "system":
@@ -723,6 +755,7 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
                 )
                 if msg is None:
                     _drift_skipped_dedup.append((seq, role, kind, jsonl_uuid))
+                    _replayed_idx.add(i)
                     continue
 
             else:
@@ -815,7 +848,14 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
         # Real-time drift snapshot: compare full parser-emitted UUID set
         # against DB UUID set for this agent. Anything in JSONL but not in
         # DB is drift. Cheap (one indexed query, ~1ms for typical sessions).
-        _parser_uuids = {t[3] for t in turns if len(t) > 3 and t[3]}
+        # Intentionally-unimported turns are excluded — they never get DB
+        # rows, so counting them produced a permanent drift_detected error
+        # on every cycle.
+        _parser_uuids = {
+            t[3] for t in turns
+            if len(t) > 3 and t[3]
+            and not _is_unimported_turn(t[0], t[4] if len(t) > 4 else None)
+        }
         if _parser_uuids:
             _db_uuids_now = set(
                 _r[0] for _r in
@@ -968,17 +1008,23 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
         # Derive state signals by accumulating across new_turns. Last-only
         # was structurally fragile: Claude Code's JSONL writer occasionally
         # places a trailing assistant entry after stop_hook_summary (with an
-        # earlier timestamp), which left agents stuck EXECUTING. Accumulator
-        # is safe now that 93fbd00 distinguishes real drift from benign
-        # timing gaps — full-scan replay is rare and already restricted
-        # to genuinely-missing turns; the residual side-effect risk on
-        # restart (extra unread bump / push retry) is acceptable.
+        # earlier timestamp), which left agents stuck EXECUTING.
+        #
+        # Replayed turns (_replayed_idx — UUID-dedup'd against rows already
+        # in the DB) are excluded: they are history, not live signals. A
+        # pointer rewind re-slices old turns, and counting their stop_hooks
+        # flipped EXECUTING→IDLE mid-task and re-fired stop-hook operations
+        # (push notify, unread bump, dispatch). Genuinely-new turns are
+        # always inserted (or promoted sent→delivered), so live signals —
+        # including the trailing-assistant case above — survive the gate.
         _saw_user_turn = False
         _saw_assistant_turn = False
         _saw_stop_hook = False
         _saw_interrupt = False
         _saw_rate_limit = False
-        for _t in new_turns:
+        for _i, _t in enumerate(new_turns):
+            if _i in _replayed_idx:
+                continue
             _r = _t[0]
             _k = _t[4] if len(_t) > 4 else None
             if _r == "user":
@@ -1211,8 +1257,22 @@ async def sync_full_scan(ad, ctx: SyncContext, reason: str = "startup"):
         db_by_uuid = {m.jsonl_uuid: m for m in db_msgs}
         logger.debug("Agent %s: full_scan found %d DB messages with UUID", ctx.agent_id[:8], len(db_msgs))
 
-        # Detect drift
-        missing_in_db = [u for u in jsonl_uuids if u not in db_by_uuid]
+        # Detect drift. Intentionally-unimported turns (slash_signal) are
+        # excluded from the missing set: they never get DB rows by design,
+        # so counting them as missing rewinds the pointer on EVERY full
+        # scan and replays history. They stay in jsonl_uuids on purpose —
+        # extra_in_db must still recognize legacy DB rows holding their
+        # uuids (pre-93ca3330 imports), otherwise a compact scan would
+        # purge those rows as orphans.
+        _unimported_uuids = {
+            t[3] for t in turns
+            if len(t) > 3 and t[3]
+            and _is_unimported_turn(t[0], t[4] if len(t) > 4 else None)
+        }
+        missing_in_db = [
+            u for u in jsonl_uuids
+            if u not in db_by_uuid and u not in _unimported_uuids
+        ]
         extra_in_db = [
             m for m in db_msgs
             if m.jsonl_uuid and m.jsonl_uuid not in jsonl_uuids

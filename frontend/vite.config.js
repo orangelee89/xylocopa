@@ -22,12 +22,21 @@ const ICON_BASE = `https://cdn.jsdelivr.net/gh/jyao97/xylocopa@v${pkg.version}/f
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
-    // Inject __APP_VERSION__ placeholder in index.html with the current
-    // package.json version (used by the apple-touch-icon CDN URL).
+    // Inject __APP_VERSION__ and __BUILD_HASH__ placeholders in index.html.
+    // APP_VERSION: apple-touch-icon CDN URL.
+    // BUILD_HASH: auto cache-bust — every build produces a new hash so
+    // clients clear their stale SW without a manual version bump.
     {
-      name: 'inject-app-version',
-      transformIndexHtml(html) {
-        return html.replace(/__APP_VERSION__/g, pkg.version)
+      name: 'inject-build-vars',
+      transformIndexHtml(html, ctx) {
+        let buildHash = Date.now().toString(36);
+        if (ctx.bundle) {
+          const entry = Object.keys(ctx.bundle).find(k => k.startsWith('assets/index-') && k.endsWith('.js'));
+          if (entry) buildHash = entry.replace(/^assets\/index-|\.js$/g, '');
+        }
+        return html
+          .replace(/__APP_VERSION__/g, pkg.version)
+          .replace(/__BUILD_HASH__/g, buildHash)
       },
     },
     // Vite's built-in htmlFallbackMiddleware rewrites ALL 404s to
@@ -163,6 +172,11 @@ export default defineConfig({
     https: httpsConfig,
     host: '0.0.0.0',
     port: 3000,
+    // Vite's built-in CORS middleware answers /api OPTIONS preflights itself
+    // (and its default origin allowlist rejects the "null" origin sandboxed
+    // preview iframes send), so requests never reach the backend's CORS
+    // config. Disable it — the app is same-origin and the backend owns CORS.
+    cors: false,
     hmr: {
       // Explicit HMR config stabilises the WebSocket on mobile with self-signed certs
       protocol: httpsConfig ? 'wss' : 'ws',
@@ -179,6 +193,7 @@ export default defineConfig({
     https: httpsConfig,
     host: '0.0.0.0',
     port: 5844,
+    cors: false,  // same rationale as `server.cors` above
     proxy: {
       '/api': 'http://localhost:1272',
       '/ws': { target: 'ws://localhost:1272', ws: true },

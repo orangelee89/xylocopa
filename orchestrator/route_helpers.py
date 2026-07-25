@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 import re
 
 from agent_dispatcher import ACTIVE_STATUSES
-from models import Agent, Project, StarredSession
+from models import Agent, Project, StarredSession, Task
 from schemas import AgentBrief
 
 logger = logging.getLogger("orchestrator")
@@ -123,6 +123,30 @@ def check_project_capacity(db, project_name: str) -> tuple[int, int]:
     return (active, proj.max_concurrent)
 
 
+def get_agent_or_404(db: Session, agent_id: str) -> Agent:
+    """Return the Agent row or raise HTTP 404."""
+    agent = db.get(Agent, agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return agent
+
+
+def get_project_or_404(db: Session, name: str) -> Project:
+    """Return the Project row or raise HTTP 404."""
+    proj = db.get(Project, name)
+    if not proj:
+        raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
+    return proj
+
+
+def get_task_or_404(db: Session, task_id: str) -> Task:
+    """Return the Task row or raise HTTP 404."""
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
 def resolve_project_path(name: str, db) -> str:
     """Return the project's absolute path. Checks DB first, then PROJECTS_DIR."""
     proj = db.get(Project, name)
@@ -184,9 +208,13 @@ def create_tmux_claude_session(
     # defense in depth against env name churn.
     env_setup += " && export CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=999999999"
     env_setup += " && export CLAUDE_CODE_RESUME_THRESHOLD_MINUTES=999999"
-    # Enable 1M context window (--model drops [1m] suffix; alias + env var works)
+    # Enable 1M context window (--model drops [1m] suffix; alias + env var works).
+    # Opus 1M is plan-covered, but Sonnet 1M currently requires usage credits this
+    # account lacks ("API Error: Usage credits required for 1M context") — so pin
+    # Sonnet to standard 200K instead of [1m], otherwise every Sonnet agent fails
+    # to launch. Re-add the [1m] suffix here if/when Sonnet 1M becomes available.
     env_setup += ' && export ANTHROPIC_DEFAULT_OPUS_MODEL="claude-opus-4-6[1m]"'
-    env_setup += ' && export ANTHROPIC_DEFAULT_SONNET_MODEL="claude-sonnet-4-6[1m]"'
+    env_setup += ' && export ANTHROPIC_DEFAULT_SONNET_MODEL="claude-sonnet-5"'
     if agent_id:
         env_setup += f" && export XY_AGENT_ID={agent_id} && export AHIVE_AGENT_ID={agent_id}"
     _sp.run(["tmux", "send-keys", "-t", pane_id, env_setup, "Enter"],
@@ -267,12 +295,41 @@ def graceful_kill_tmux_agent(pane_id: str | None, agent_id: str):
             logger.debug("tmux kill-session %s failed (may already be dead)", session_name)
 
 
+# Claude Code's `--worktree` flag hard-rejects names longer than this
+# ("Invalid worktree name: must be 64 characters or fewer"), which makes the
+# CLI exit before the TUI starts and the agent launch fail.
+MAX_WORKTREE_NAME_LEN = 64
+
+
+def sanitize_worktree_name(name: str) -> str:
+    """Normalize a worktree name so `claude --worktree <name>` never rejects it.
+
+    LLM- or user-supplied names can carry invalid chars, repeated tokens, or
+    run past Claude Code's 64-char limit. Collapse to kebab-case, drop adjacent
+    duplicate tokens, and cap length on a token boundary (no dangling word).
+    """
+    name = re.sub(r"[^a-z0-9-]", "-", (name or "").lower())
+    name = re.sub(r"-+", "-", name).strip("-")
+    if not name:
+        return "task"
+    # Drop adjacent duplicate tokens: "active-xylo-xylo-3dgs" -> "active-xylo-3dgs".
+    tokens: list[str] = []
+    for tok in name.split("-"):
+        if tok and (not tokens or tokens[-1] != tok):
+            tokens.append(tok)
+    name = "-".join(tokens)
+    if len(name) > MAX_WORKTREE_NAME_LEN:
+        head = name[:MAX_WORKTREE_NAME_LEN]
+        name = (head.rsplit("-", 1)[0] if "-" in head else head).strip("-")
+    return name or "task"
+
+
 def generate_worktree_name_local(prompt: str) -> str:
     """Generate a short branch-style worktree name from the prompt (no API)."""
     words = re.sub(r"[^a-zA-Z0-9\s]", "", prompt).lower().split()
     skip = {"the", "a", "an", "to", "in", "on", "for", "and", "or", "is", "it", "of", "with", "my", "me", "i", "this", "that", "please", "can", "you", "do", "make", "let"}
     words = [w for w in words if w not in skip][:4]
-    return "-".join(words) if words else "task"
+    return sanitize_worktree_name("-".join(words) if words else "task")
 
 
 def enrich_agent_briefs(rows, request, db: Session | None = None) -> list[AgentBrief]:

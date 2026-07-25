@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from config import CC_MODEL, CLAUDE_HOME, MAX_CONCURRENT_WORKERS
+from config import CLAUDE_HOME, MAX_CONCURRENT_WORKERS, SUMMARY_MODEL
 from plat import platform as _platform
 from utils import utcnow as _utcnow, truncate as _truncate
 from database import SessionLocal
@@ -39,7 +39,7 @@ from worker_manager import WorkerManager
 logger = logging.getLogger("orchestrator.agent_dispatcher")
 
 # Agent status groupings for query filters
-ALIVE_STATUSES = [AgentStatus.IDLE, AgentStatus.EXECUTING, AgentStatus.STARTING, AgentStatus.IDLE]
+ALIVE_STATUSES = [AgentStatus.IDLE, AgentStatus.EXECUTING, AgentStatus.STARTING]
 ACTIVE_STATUSES = [AgentStatus.STARTING, AgentStatus.EXECUTING, AgentStatus.IDLE]
 TERMINAL_STATUSES = [AgentStatus.STOPPED, AgentStatus.ERROR]
 
@@ -49,24 +49,12 @@ TERMINAL_STATUSES = [AgentStatus.STOPPED, AgentStatus.ERROR]
 _STALE_SESSION_THRESHOLD = 1800
 
 
-def _query_verify_agents(db: Session, task_id, *, alive_only=True):
-    """Query verify sub-agents for a task."""
-    q = db.query(Agent).filter(
-        Agent.task_id == task_id,
-        Agent.is_subagent == True,
-        Agent.name.like("Verify:%"),
-    )
-    if alive_only:
-        q = q.filter(Agent.status.notin_([AgentStatus.STOPPED, AgentStatus.ERROR]))
-    return q.all()
-
-
 from jsonl_parser import (  # noqa: E402 — extracted module
     parse_session_turns as _parse_session_turns,
     strip_agent_preamble as _strip_agent_preamble,
-    format_tool_summary as _format_tool_summary,
+    # _derive_selected_index is re-imported from here by routers/hooks.py
+    # and test_multi_question.py — keep even though unused locally.
     derive_selected_index as _derive_selected_index,
-    _is_image_metadata,
 )
 
 
@@ -378,184 +366,6 @@ def _terminate_pid(pid: int, timeout: float = 3.0) -> bool:
         return True
 
 
-# Image metadata injected by Claude Code's Read tool — internal only, hide from UI
-
-
-def _parse_stream_parts(
-    logs: str,
-) -> tuple[list[tuple[str, str]], dict | None, list[dict]]:
-    """Parse stream-json logs into an ordered list of (kind, content) parts.
-
-    Returns ``(parts, result_event, interactive_items)`` where *parts* is a
-    list of ``("text", text_string)`` or ``("tool", summary_string)`` tuples,
-    and *interactive_items* captures any ``AskUserQuestion`` /
-    ``ExitPlanMode`` tool calls together with their answers (if present).
-
-    Tool activity visualization is handled entirely by PreToolUse/PostToolUse
-    hooks — no stream-based active_tool detection needed.
-    """
-    parts: list[tuple[str, str]] = []
-    result_event = None
-    interactive_items: list[dict] = []
-    interactive_by_id: dict[str, dict] = {}
-    tool_result_ids: set[str] = set()
-
-    for line in logs.strip().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-            if event.get("type") == "result":
-                result_event = event
-
-            if event.get("type") == "assistant" and "message" in event:
-                # Skip subagent messages (Task agents)
-                if event.get("parent_tool_use_id"):
-                    continue
-                msg = event["message"]
-                if isinstance(msg, dict):
-                    for block in msg.get("content", []):
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") == "text":
-                            if not _is_image_metadata(block.get("text", "")):
-                                parts.append(("text", block["text"]))
-                        elif block.get("type") == "tool_use":
-                            tool_name = block.get("name", "")
-                            tool_input = block.get("input", {})
-                            tool_use_id = block.get("id", "")
-
-                            # Capture interactive tool calls
-                            if tool_name == "AskUserQuestion":
-                                entry = {
-                                    "type": "ask_user_question",
-                                    "tool_use_id": tool_use_id,
-                                    "questions": tool_input.get("questions", []),
-                                    "answer": None,
-                                }
-                                interactive_items.append(entry)
-                                interactive_by_id[tool_use_id] = entry
-                            elif tool_name == "ExitPlanMode":
-                                entry = {
-                                    "type": "exit_plan_mode",
-                                    "tool_use_id": tool_use_id,
-                                    "allowedPrompts": tool_input.get("allowedPrompts", []),
-                                    "plan": tool_input.get("plan", ""),
-                                    "answer": None,
-                                }
-                                interactive_items.append(entry)
-                                interactive_by_id[tool_use_id] = entry
-
-                            summary = _format_tool_summary(
-                                tool_name, tool_input,
-                            )
-                            if summary:
-                                parts.append(("tool", summary))
-
-            # Check user entries for tool_result answers to interactive calls
-            if event.get("type") == "user":
-                user_content = event.get("message", {}).get("content", "")
-                if isinstance(user_content, list):
-                    for block in user_content:
-                        if isinstance(block, dict) and block.get("type") == "tool_result":
-                            tid = block.get("tool_use_id", "")
-                            tool_result_ids.add(tid)
-                            if tid in interactive_by_id:
-                                rc = block.get("content", "")
-                                if isinstance(rc, list):
-                                    rc = " ".join(
-                                        b.get("text", "") if isinstance(b, dict) else str(b)
-                                        for b in rc
-                                    ).strip()
-                                interactive_by_id[tid]["answer"] = rc
-                                _derive_selected_index(interactive_by_id[tid])
-
-        except json.JSONDecodeError:
-            continue  # expected: partial/truncated lines during streaming
-        except (KeyError, TypeError):
-            logger.warning("_parse_stream_parts: unexpected error parsing line: %s", line[:200], exc_info=True)
-            continue
-
-    return parts, result_event, interactive_items
-
-
-def _format_parts(parts: list[tuple[str, str]]) -> str:
-    """Format parsed parts into a single markdown-ish string."""
-    if not parts:
-        return ""
-    groups = []
-    current_tools = []
-    for kind, content in parts:
-        if kind == "tool":
-            current_tools.append(content)
-        else:
-            if current_tools:
-                groups.append("\n".join(current_tools))
-                current_tools = []
-            groups.append(content)
-    if current_tools:
-        groups.append("\n".join(current_tools))
-
-    text = "\n\n".join(groups)
-    # Strip legacy EXIT_SUCCESS / EXIT_FAILURE markers
-    text = re.sub(r"\n?EXIT_SUCCESS\s*$", "", text).strip()
-    text = re.sub(r"\n?EXIT_FAILURE:?.*$", "", text).strip()
-    return text
-
-
-
-def _extract_result(logs: str) -> tuple[str, str | None]:
-    """Extract agent response text and tool call summaries from stream-json.
-
-    Returns ``(text, meta_json)`` where *meta_json* is a JSON string
-    containing interactive tool call data (``AskUserQuestion``,
-    ``ExitPlanMode``) if any were found, or ``None``.
-    """
-    parts, result_event, interactive_items = _parse_stream_parts(logs)
-
-    meta_json = None
-    if interactive_items:
-        meta_json = json.dumps({"interactive": interactive_items})
-
-    # Friendly error messages for known error patterns
-    if result_event and result_event.get("is_error"):
-        errors = result_event.get("errors", [])
-        for err in errors:
-            if isinstance(err, str) and "No conversation found with session ID" in err:
-                return (
-                    "This session's conversation data is no longer available. "
-                    "It may have been cleaned up or created on a different machine. "
-                    "Please start a new conversation instead.",
-                    meta_json,
-                )
-
-    text = _format_parts(parts)
-    if text:
-        return text, meta_json
-
-    # Fallback: return last chunk of raw output — but skip if the log only
-    # contains system/init events (no actual assistant response).
-    lines = logs.strip().splitlines()
-    has_only_system = True
-    for raw_line in lines:
-        raw_line = raw_line.strip()
-        if not raw_line:
-            continue
-        try:
-            ev = json.loads(raw_line)
-            if ev.get("type") not in ("system", None):
-                has_only_system = False
-                break
-        except (json.JSONDecodeError, TypeError):
-            has_only_system = False
-            break
-    if has_only_system:
-        return "(no output)", meta_json
-    fallback = "\n".join(lines[-20:]) if lines else "(no output)"
-    return fallback, meta_json
-
-
 def _parse_session_model(jsonl_path: str) -> str | None:
     """Extract the model from the first assistant message in a session JSONL."""
     try:
@@ -721,7 +531,7 @@ def _grep_dedup_insights(new_section: str, existing_progress: str,
     # hook returns {} for non-agent subprocesses, causing empty output).
     result = subprocess.run(
         [CLAUDE_BIN, "-p", "-", "--output-format", "text",
-         "--no-session-persistence"],
+         "--no-session-persistence", "--model", SUMMARY_MODEL],
         input=dedup_prompt,
         capture_output=True, text=True, timeout=120,
         cwd="/tmp",
@@ -776,7 +586,7 @@ def _translate_to_english(text_input: str) -> str:
         import openai
         client = openai.OpenAI(timeout=5)
         resp = client.chat.completions.create(
-            model=os.getenv("SUMMARY_MODEL", "gpt-4o-mini"),
+            model=os.getenv("OPENAI_QUICK_MODEL", "gpt-4o-mini"),
             messages=[{
                 "role": "user",
                 "content": f"Translate the following to English technical keywords (no explanation, just the keywords separated by spaces):\n{text_input[:300]}",
@@ -904,7 +714,7 @@ def query_insights_ai(db, project: str, user_message: str, limit: int = 50) -> l
         import openai
         client = openai.OpenAI(timeout=5)
         resp = client.chat.completions.create(
-            model=os.getenv("SUMMARY_MODEL", "gpt-4o-mini"),
+            model=os.getenv("OPENAI_QUICK_MODEL", "gpt-4o-mini"),
             messages=[{"role": "user", "content": prompt}],
             max_tokens=100,
             temperature=0,
@@ -2323,7 +2133,7 @@ Here are the day's conversations (with timestamps):
         # hook returns {} for non-agent subprocesses, causing empty output).
         result = subprocess.run(
             [CLAUDE_BIN, "-p", "-", "--output-format", "text",
-             "--no-session-persistence"],
+             "--no-session-persistence", "--model", SUMMARY_MODEL],
             input=prompt,
             capture_output=True, text=True, timeout=600,
             cwd="/tmp",
@@ -2600,6 +2410,14 @@ Here are the day's conversations (with timestamps):
 
         agent.status = AgentStatus.STOPPED
 
+        # Port web apps die with their presenting agent (one live instance
+        # per agent by design — see webapp_reaper module docstring).
+        try:
+            from webapp_reaper import reap_agent_webapps
+            reap_agent_webapps(db, agent.id)
+        except Exception:
+            logger.exception("webapp reaper failed for agent %s", agent.id[:8])
+
         if fail_executing:
             executing_msgs = db.query(Message).filter(
                 Message.agent_id == agent.id,
@@ -2696,6 +2514,13 @@ Here are the day's conversations (with timestamps):
 
         agent.status = AgentStatus.ERROR
 
+        # Port web apps die with their presenting agent (see webapp_reaper).
+        try:
+            from webapp_reaper import reap_agent_webapps
+            reap_agent_webapps(db, agent.id)
+        except Exception:
+            logger.exception("webapp reaper failed for agent %s", agent.id[:8])
+
         if fail_executing:
             for m in db.query(Message).filter(
                 Message.agent_id == agent.id,
@@ -2761,6 +2586,14 @@ Here are the day's conversations (with timestamps):
                 target_status = TaskStatus.FAILED
             else:
                 target_status = TaskStatus.COMPLETE
+
+        # Launch-failure recovery: an agent that errored before ever getting a
+        # CLI session (session_id is None) never actually ran — its prompt was
+        # never delivered. Send the task back to INBOX (editable and
+        # re-dispatchable; re-dispatch re-sanitizes a bad worktree name) instead
+        # of stranding it in FAILED, where the prompt can't be recovered via UI.
+        if target_status == TaskStatus.FAILED and not agent.session_id:
+            target_status = TaskStatus.INBOX
 
         from task_state import TaskStateMachine
         TaskStateMachine.transition(task, target_status, strict=False)
@@ -3592,6 +3425,84 @@ Here are the day's conversations (with timestamps):
             Message.status.in_([MessageStatus.COMPLETED, MessageStatus.EXECUTING]),
         ).first() is None
 
+    async def _query_first_message_insights(
+        self, db: Session, agent: Agent, project: Project, content: str,
+        task: Task | None,
+    ) -> list[str]:
+        """RAG insights for an agent's first user message (else empty).
+
+        Task agents use a task-specific query with a higher limit;
+        non-task agents query by message content (AI-assisted when the
+        project has ai_insights enabled).
+        """
+        if not content or not self._is_first_user_message(db, agent.id):
+            return []
+        if task:
+            query_text = f"{task.title} {task.description or ''}"
+            return await asyncio.to_thread(
+                _query_insights_threadsafe,
+                project.name, query_text, 15, 7, True,
+            )
+        if project.ai_insights:
+            return await asyncio.to_thread(
+                _query_insights_ai_threadsafe, project.name, content,
+            )
+        return await asyncio.to_thread(
+            _query_insights_threadsafe,
+            project.name, content, 10,
+        )
+
+    @staticmethod
+    def _patch_meta_json(msg: Message, **updates) -> None:
+        """Merge *updates* into msg.meta_json (tolerates corrupt JSON)."""
+        meta: dict = {}
+        if msg.meta_json:
+            try:
+                meta = json.loads(msg.meta_json)
+            except (json.JSONDecodeError, ValueError):
+                logger.warning("_patch_meta_json: corrupt meta_json for msg %s, resetting", msg.id)
+        meta.update(updates)
+        msg.meta_json = json.dumps(meta)
+
+    @staticmethod
+    def _retry_display_content(task: Task | None, source: str | None) -> str | None:
+        """display_content override for a retry task's first message, or None.
+
+        Shows the user's retry feedback in the display file instead of the
+        full structured prompt sent to Claude.
+        """
+        if (source == "task" and task and task.retry_context
+                and (task.attempt_number or 0) > 1):
+            return re.sub(
+                r'^User feedback:\s*', '', task.retry_context, flags=re.IGNORECASE,
+            )
+        return None
+
+    def _wrap_dispatch_prompt(
+        self, db: Session, agent: Agent, project: Project, content: str,
+        task: Task | None, insights_list: list[str],
+    ) -> str:
+        """Wrap a message with project context for delivery to Claude.
+
+        Initial task dispatch builds the full task body (title/description/
+        retry context, with insights inline) and wraps that.  Follow-up
+        messages and non-task agents wrap the actual user content — the
+        agent already has task context from the resumed session, and
+        resending the original task prompt would cause it to ignore the
+        new instruction.
+        """
+        if task and self._is_first_user_message(db, agent.id):
+            task_body, _ = self._build_task_prompt(
+                task, db=None, insights_list=insights_list,
+            )
+            # insights_list=[] — _build_task_prompt already inlined them.
+            return self._build_agent_prompt(
+                agent, project, task_body, insights_list=[],
+            )
+        return self._build_agent_prompt(
+            agent, project, content, insights_list=insights_list,
+        )
+
     async def _prepare_pre_sent_entry(
         self,
         db: Session,
@@ -3603,7 +3514,6 @@ Here are the day's conversations (with timestamps):
         status: str = "queued",
         scheduled_at: datetime | None = None,
         wrap_prompt: bool = False,
-        include_history: bool = False,
         msg_id: str | None = None,
     ) -> tuple[dict, str, list[str]]:
         """Build a pre-sent entry dict (NOT a DB row) plus the prompt to
@@ -3625,54 +3535,25 @@ Here are the day's conversations (with timestamps):
         import uuid as _uuid
 
         # 1. RAG insights — only for the first user message
-        insights_list: list[str] = []
         task: Task | None = db.get(Task, agent.task_id) if agent.task_id else None
-        if content and self._is_first_user_message(db, agent.id):
-            if task:
-                query_text = f"{task.title} {task.description or ''}"
-                insights_list = await asyncio.to_thread(
-                    _query_insights_threadsafe,
-                    project.name, query_text, 15, 7, True,
-                )
-            elif project.ai_insights:
-                insights_list = await asyncio.to_thread(
-                    _query_insights_ai_threadsafe, project.name, content,
-                )
-            else:
-                insights_list = await asyncio.to_thread(
-                    _query_insights_threadsafe,
-                    project.name, content, 10,
-                )
+        insights_list = await self._query_first_message_insights(
+            db, agent, project, content, task,
+        )
 
         # 2. Build metadata dict (same shape as DB meta_json would hold).
         metadata: dict = {}
         if insights_list:
             metadata["insights"] = insights_list
-        if (source == "task" and task and task.retry_context
-                and (task.attempt_number or 0) > 1):
-            metadata["display_content"] = re.sub(
-                r'^User feedback:\s*', '', task.retry_context, flags=re.IGNORECASE,
-            )
+        display_content = self._retry_display_content(task, source)
+        if display_content is not None:
+            metadata["display_content"] = display_content
 
         # 3. Build prompt (optionally wrapped with project context)
         prompt = content
         if wrap_prompt:
-            is_first = self._is_first_user_message(db, agent.id)
-            if task and is_first:
-                task_body, _ = self._build_task_prompt(
-                    task, db=None, insights_list=insights_list,
-                )
-                prompt = self._build_agent_prompt(
-                    agent, project, task_body,
-                    include_history=include_history, db=db,
-                    insights_list=[],
-                )
-            else:
-                prompt = self._build_agent_prompt(
-                    agent, project, content,
-                    include_history=include_history, db=db,
-                    insights_list=insights_list,
-                )
+            prompt = self._wrap_dispatch_prompt(
+                db, agent, project, content, task, insights_list,
+            )
 
         # 4. Update agent preview
         agent.last_message_preview = content[:200]
@@ -3703,7 +3584,6 @@ Here are the day's conversations (with timestamps):
         existing_message: Message | None = None,
         source: str | None = "web",
         wrap_prompt: bool = False,
-        include_history: bool = False,
     ) -> tuple[Message, str, list[str]]:
         """Prepare a user message for dispatch.  Single entry point for all
         message paths — handles RAG insights, metadata, prompt wrapping,
@@ -3721,25 +3601,10 @@ Here are the day's conversations (with timestamps):
         - WebSocket notifications
         """
         # 1. RAG insights — only for the first user message
-        insights_list: list[str] = []
         task: Task | None = db.get(Task, agent.task_id) if agent.task_id else None
-        if content and self._is_first_user_message(db, agent.id):
-            if task:
-                # Task agents: use task-specific query with higher limit
-                query_text = f"{task.title} {task.description or ''}"
-                insights_list = await asyncio.to_thread(
-                    _query_insights_threadsafe,
-                    project.name, query_text, 15, 7, True,
-                )
-            elif project.ai_insights:
-                insights_list = await asyncio.to_thread(
-                    _query_insights_ai_threadsafe, project.name, content,
-                )
-            else:
-                insights_list = await asyncio.to_thread(
-                    _query_insights_threadsafe,
-                    project.name, content, 10,
-                )
+        insights_list = await self._query_first_message_insights(
+            db, agent, project, content, task,
+        )
 
         # 2. Create or reuse message
         if existing_message:
@@ -3755,59 +3620,21 @@ Here are the day's conversations (with timestamps):
 
         # 3. Store insights in meta_json
         if insights_list:
-            existing_meta = {}
-            if msg.meta_json:
-                try:
-                    existing_meta = json.loads(msg.meta_json)
-                except (json.JSONDecodeError, ValueError):
-                    logger.warning("_prepare_dispatch: corrupt meta_json for msg %s, resetting", msg.id)
-            existing_meta["insights"] = insights_list
-            msg.meta_json = json.dumps(existing_meta)
+            self._patch_meta_json(msg, insights=insights_list)
 
         # 3b. For retry task's first message, store display_content so the
         # display file shows the user's retry feedback instead of the
         # full structured prompt sent to Claude.
-        if (source == "task" and task and task.retry_context
-                and (task.attempt_number or 0) > 1):
-            _meta = {}
-            if msg.meta_json:
-                try:
-                    _meta = json.loads(msg.meta_json)
-                except (json.JSONDecodeError, ValueError):
-                    _meta = {}
-            _meta["display_content"] = re.sub(
-                r'^User feedback:\s*', '', task.retry_context, flags=re.IGNORECASE,
-            )
-            msg.meta_json = json.dumps(_meta)
+        display_content = self._retry_display_content(task, source)
+        if display_content is not None:
+            self._patch_meta_json(msg, display_content=display_content)
 
         # 4. Build prompt (optionally wrapped with project context)
         prompt = content
         if wrap_prompt:
-            is_first = self._is_first_user_message(db, agent.id)
-            if task and is_first:
-                # Initial task dispatch: build full task body with
-                # title/description/retry context, then wrap with
-                # project context.  insights_list=[] for
-                # _build_agent_prompt since _build_task_prompt already
-                # includes them inline.
-                task_body, _ = self._build_task_prompt(
-                    task, db=None, insights_list=insights_list,
-                )
-                prompt = self._build_agent_prompt(
-                    agent, project, task_body,
-                    include_history=include_history, db=db,
-                    insights_list=[],
-                )
-            else:
-                # Follow-up message OR non-task agent: use the actual
-                # user content.  The agent already has full task context
-                # from the resumed session — resending the original task
-                # prompt would cause it to ignore the new instruction.
-                prompt = self._build_agent_prompt(
-                    agent, project, content,
-                    include_history=include_history, db=db,
-                    insights_list=insights_list,
-                )
+            prompt = self._wrap_dispatch_prompt(
+                db, agent, project, content, task, insights_list,
+            )
 
         # 5. Update agent preview
         agent.last_message_preview = content[:200]
@@ -3817,7 +3644,6 @@ Here are the day's conversations (with timestamps):
 
     def _build_agent_prompt(
         self, agent: Agent, project: Project, user_message: str,
-        include_history: bool = False, db: Session | None = None,
         insights_list: list[str] | None = None,
     ) -> str:
         """Build the wrapped prompt sent to Claude for an agent message.
@@ -3829,10 +3655,6 @@ Here are the day's conversations (with timestamps):
         Agent/message ownership is tracked via .owner sidecar files,
         NOT embedded in the prompt content.
         """
-        history_block = ""
-        if include_history and db:
-            history_block = self._format_conversation_history(agent, db)
-
         # Format insights block from pre-computed list
         insights_block = ""
         if insights_list is None:
@@ -3859,41 +3681,11 @@ Here are the day's conversations (with timestamps):
             f"First read the project's CLAUDE.md to understand project conventions.\n"
             f"Do NOT write to memory files (.claude/memory/, MEMORY.md) or modify CLAUDE.md.\n"
             f"\n"
-            f"{history_block}\n"
             f"{user_message}"
             f"{insights_block}\n\n"
             f"If you make code changes, commit with message format: "
             f"[scope] short description"
         )
-
-    def _format_conversation_history(self, agent: Agent, db: Session) -> str:
-        """Format recent conversation messages as context for a fresh session."""
-        recent = (
-            db.query(Message)
-            .filter(
-                Message.agent_id == agent.id,
-                Message.role.in_([MessageRole.USER, MessageRole.AGENT]),
-                Message.status.in_([MessageStatus.COMPLETED, MessageStatus.FAILED]),
-            )
-            .order_by(Message.created_at.desc())
-            .limit(20)
-            .all()
-        )
-        if not recent:
-            return ""
-
-        recent.reverse()  # chronological order
-        lines = ["\n--- Previous conversation history (for context) ---"]
-        for msg in recent:
-            role = "User" if msg.role == MessageRole.USER else "Agent"
-            # Truncate long agent responses to keep prompt manageable
-            content = msg.content
-            if role == "Agent" and len(content) > 500:
-                content = content[:500] + "… [truncated]"
-            lines.append(f"[{role}]: {content}")
-        lines.append("--- End of history ---\n")
-        return "\n".join(lines)
-
 
     def _auto_detect_cli_sessions(self, db: Session):
         """Revive managed agents (ah-* tmux sessions) whose process restarted.

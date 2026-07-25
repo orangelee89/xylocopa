@@ -18,7 +18,7 @@ from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config import CC_MODEL, CLAUDE_HOME, DISPLAY_DIR, VALID_MODELS
+from config import CC_MODEL, CLAUDE_HOME, DISPLAY_DIR, PORT, VALID_MODELS
 from database import SessionLocal, get_db
 from models import (
     Agent, AgentInsightSuggestion, AgentMode, AgentStatus,
@@ -35,6 +35,7 @@ from schemas import (
 from route_helpers import (
     check_project_capacity, compute_successor_id,
     create_tmux_claude_session, enrich_agent_briefs,
+    get_agent_or_404, get_project_or_404,
     generate_worktree_name_local, graceful_kill_tmux,
     graceful_kill_tmux_agent,
     subprocess_clean_env, tmux_launch_sem,
@@ -55,6 +56,7 @@ _MODEL_TO_ALIAS = {
     "claude-opus-4-8": "claude-opus-4-8",
     "claude-opus-4-7": "claude-opus-4-7",
     "claude-opus-4-6": "opus",
+    "claude-sonnet-5": "sonnet",
     "claude-sonnet-4-6": "sonnet",
     "claude-haiku-4-5-20251001": "haiku",
 }
@@ -290,8 +292,7 @@ def _write_agent_hooks_config(project_path: str):
 
     SessionStart is handled globally via _write_global_session_hook().
     """
-    port = os.getenv("PORT", "8080")
-    base_url = f"http://localhost:{port}/api/hooks"
+    base_url = f"http://localhost:{PORT}/api/hooks"
 
     hook_script = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -777,9 +778,7 @@ async def launch_tmux_agent(request: Request, db: Session = Depends(get_db)):
     if not project_name:
         raise HTTPException(status_code=400, detail="Project is required")
 
-    proj = db.get(Project, project_name)
-    if not proj:
-        raise HTTPException(status_code=404, detail=f"Project '{project_name}' not found")
+    proj = get_project_or_404(db, project_name)
     if not os.path.isdir(proj.path):
         raise HTTPException(status_code=400, detail="Project directory not found on disk")
 
@@ -1456,9 +1455,7 @@ async def adopt_unlinked_session(
     project_name = body.get("project") or os.path.basename(info.get("cwd", "").rstrip("/"))
     existing_agent_id = body.get("agent_id")
 
-    proj = db.get(Project, project_name)
-    if not proj:
-        raise HTTPException(status_code=404, detail=f"Project '{project_name}' not found")
+    proj = get_project_or_404(db, project_name)
 
     actual_cwd = info.get("cwd", "")
 
@@ -1496,9 +1493,7 @@ async def adopt_unlinked_session(
 
     if existing_agent_id:
         # Bind to existing agent
-        agent = db.get(Agent, existing_agent_id)
-        if not agent:
-            raise HTTPException(status_code=404, detail="Agent not found")
+        agent = get_agent_or_404(db, existing_agent_id)
         agent.session_id = session_id
         agent.tmux_pane = info.get("tmux_pane")
         if agent.status in (AgentStatus.STOPPED, AgentStatus.ERROR):
@@ -2053,8 +2048,7 @@ async def get_context_usage_endpoint(agent_id: str, db: Session = Depends(get_db
     pill bootstraps from this on mount; subsequent updates flow over WS
     via `emit_context_usage` so the popover never refetches separately.
     """
-    if not db.get(Agent, agent_id):
-        raise HTTPException(status_code=404, detail="Agent not found")
+    get_agent_or_404(db, agent_id)
     from context import get_context_breakdown
     return get_context_breakdown(agent_id)
 
@@ -2071,9 +2065,7 @@ async def get_agent_cc_sessions(agent_id: str, db: Session = Depends(get_db)):
     from models import CCSession
     from context.lifetime import build_cc_session_tree
 
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     rows = (
         db.query(CCSession)
         .filter(CCSession.agent_id == agent_id)
@@ -2087,9 +2079,7 @@ async def get_agent_cc_sessions(agent_id: str, db: Session = Depends(get_db)):
 @router.get("/api/agents/{agent_id}", response_model=AgentOut)
 async def get_agent(agent_id: str, request: Request, db: Session = Depends(get_db)):
     """Get full agent details."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     # Compute live session file size + successor link
     result = AgentOut.model_validate(agent)
@@ -2124,9 +2114,7 @@ async def stop_agent(agent_id: str, request: Request,
                      incomplete_reason: str | None = None,
                      db: Session = Depends(get_db)):
     """Stop an agent — marks STOPPED."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if agent.status == AgentStatus.STOPPED:
         raise HTTPException(status_code=400, detail="Agent is already stopped")
 
@@ -2299,9 +2287,7 @@ async def get_agent_suggestions(agent_id: str, status: str = "pending",
 
     status: "pending" (default), "accepted", "rejected", or "processed" (accepted+rejected).
     """
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     q = db.query(AgentInsightSuggestion).filter(
         AgentInsightSuggestion.agent_id == agent_id,
     )
@@ -2322,13 +2308,9 @@ class _ApplySuggestionsBody(BaseModel):
 async def apply_agent_suggestions(agent_id: str, body: _ApplySuggestionsBody,
                                   db: Session = Depends(get_db)):
     """Accept/reject insight suggestions — write accepted ones to PROGRESS.md + FTS5."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
-    project = db.get(Project, agent.project)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = get_project_or_404(db, agent.project)
 
     accepted_ids = {item["id"] for item in body.accepted}
     edits = {item["id"]: item.get("edited_content") for item in body.accepted}
@@ -2408,9 +2390,7 @@ async def apply_agent_suggestions(agent_id: str, body: _ApplySuggestionsBody,
 @router.delete("/api/agents/{agent_id}/suggestions")
 async def discard_agent_suggestions(agent_id: str, db: Session = Depends(get_db)):
     """Reject all pending suggestions for an agent."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     db.query(AgentInsightSuggestion).filter(
         AgentInsightSuggestion.agent_id == agent_id,
@@ -2429,9 +2409,7 @@ async def discard_agent_suggestions(agent_id: str, db: Session = Depends(get_db)
 @router.post("/api/agents/{agent_id}/regenerate-insights")
 async def regenerate_agent_insights(agent_id: str, db: Session = Depends(get_db)):
     """Re-trigger insight generation for a stopped agent (e.g. after interrupted generation)."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if agent.status != AgentStatus.STOPPED:
         raise HTTPException(status_code=400, detail="Agent must be stopped")
     if agent.insight_status == "generating":
@@ -2476,9 +2454,7 @@ async def permanently_delete_agent(agent_id: str, request: Request, db: Session 
     """Permanently delete an agent, its messages, session JSONL, and output logs."""
     from session_cache import cleanup_source_session, evict_session
 
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if agent.status not in (AgentStatus.STOPPED, AgentStatus.ERROR):
         raise HTTPException(status_code=400, detail="Agent must be stopped before deleting")
 
@@ -2569,9 +2545,7 @@ async def permanently_delete_agent(agent_id: str, request: Request, db: Session 
 @router.post("/api/agents/{agent_id}/resume", response_model=AgentOut)
 async def resume_agent(agent_id: str, request: Request, db: Session = Depends(get_db)):
     """Resume a stopped or errored agent."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if agent.status not in (AgentStatus.STOPPED, AgentStatus.ERROR):
         raise HTTPException(status_code=400, detail="Agent is already running")
 
@@ -2591,9 +2565,7 @@ async def resume_agent(agent_id: str, request: Request, db: Session = Depends(ge
             }),
         )
 
-    project = db.get(Project, agent.project)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = get_project_or_404(db, agent.project)
     if project.archived:
         raise HTTPException(status_code=400, detail="Cannot resume agents for archived projects — activate first")
 
@@ -2929,9 +2901,7 @@ async def mark_all_agents_read(db: Session = Depends(get_db)):
 @router.put("/api/agents/{agent_id}", response_model=AgentOut)
 async def update_agent(agent_id: str, request: Request, db: Session = Depends(get_db)):
     """Update agent properties (currently: name)."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     body = await request.json()
     if "name" in body:
         name = str(body["name"]).strip()
@@ -3009,9 +2979,7 @@ async def get_agent_display_sent(
     updates and delivery-status patches; `_deleted` tombstones drop the
     entry entirely.
     """
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     display_path = os.path.join(DISPLAY_DIR, f"{agent_id}.jsonl")
     empty = SentDisplayResponse(messages=[], next_offset=0, has_earlier=False, has_later=False)
@@ -3132,9 +3100,7 @@ async def get_agent_display_pre_sent(
     the increment-vs-snapshot semantic confusion that gave us the
     "queued bubble disappears" bug.
     """
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     from display_writer import pre_sent_list
     entries: list[DisplayEntry] = []
@@ -3157,9 +3123,7 @@ async def wake_agent_sync(agent_id: str, request: Request, db: Session = Depends
     immediately exit.  This is the only path that does ERROR→IDLE —
     hooks calling wake_sync() won't auto-recover.
     """
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     ad = getattr(request.app.state, "agent_dispatcher", None)
     if not ad:
         raise HTTPException(status_code=503, detail="Dispatcher not ready")
@@ -3246,9 +3210,7 @@ async def send_agent_message(
     if slash_commands.is_slash_command(body.content) and not slash_commands.is_allowed(body.content):
         raise HTTPException(status_code=400, detail=slash_commands.rejection_message(body.content))
 
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if agent.status == AgentStatus.STOPPED:
         raise HTTPException(status_code=400, detail="Agent is stopped")
 
@@ -3384,9 +3346,7 @@ async def send_agent_message(
 @router.put("/api/agents/{agent_id}/read")
 async def mark_agent_read(agent_id: str, db: Session = Depends(get_db)):
     """Mark agent as read (reset unread count)."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     agent.unread_count = 0
     db.commit()
     asyncio.ensure_future(emit_agent_update(agent.id, agent.status.value, agent.project))
@@ -3406,9 +3366,7 @@ async def delete_message(agent_id: str, message_id: str, db: Session = Depends(g
     Distinct from `POST .../messages/{id}/cancel` which only soft-cancels
     (used by ESC to grey-out queued backlog without removing it).
     """
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     from display_writer import (
         pre_sent_cancel,
@@ -3451,9 +3409,7 @@ async def cancel_message(agent_id: str, message_id: str, db: Session = Depends(g
     bubbles disappear — distinct from the DELETE endpoint which removes
     the bubble entirely.
     """
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     from display_writer import pre_sent_cancel, pre_sent_get
     from websocket import emit_pre_sent_updated
@@ -3485,9 +3441,7 @@ async def update_message(
     db: Session = Depends(get_db),
 ):
     """Update content and/or scheduled_at of a queued/scheduled pre-sent message."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
 
     from display_writer import pre_sent_get, pre_sent_update
     from websocket import emit_pre_sent_updated
@@ -3531,6 +3485,279 @@ async def update_message(
     updated = pre_sent_get(agent_id, message_id) or entry
     logger.info("Message %s updated for agent %s", message_id, agent_id)
     return _synthetic_message_out(agent_id, updated)
+
+
+_CC_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+@router.post(
+    "/api/agents/{agent_id}/messages/{message_id}/diverge",
+    response_model=AgentOut,
+)
+async def diverge_message(
+    agent_id: str,
+    message_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Fork the conversation at a message into a new agent.
+
+    Copies the source CC session JSONL up to the chosen message — inclusive
+    for AGENT messages (the reply stays, the new direction starts after it),
+    exclusive for USER messages (edit-and-resend semantics) — rewrites the
+    session id on every line, and launches a fresh tmux agent with
+    `claude --resume <new_sid>`. Full fidelity: tool inputs/outputs and
+    file-state context replay from the original transcript.
+
+    Body: {"purpose": str | null}. A new Task is created when a purpose is
+    given or the source agent is task-bound; its panel attributes (model,
+    effort, worktree, priority, ...) inherit from the source task/agent.
+    """
+    import shlex
+    import uuid as _uuid
+
+    from agent_dispatcher import _write_session_owner
+    from config import CLAUDE_BIN
+    from models import CCSession
+    from session_cache import session_source_dir
+    from session_fork import fork_session_lines
+
+    agent = get_agent_or_404(db, agent_id)
+    project = get_project_or_404(db, agent.project)
+    if project.archived:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot diverge agents in archived projects — activate first",
+        )
+
+    msg = db.get(Message, message_id)
+    if not msg or msg.agent_id != agent_id:
+        raise HTTPException(status_code=404, detail="Message not found")
+    if msg.role not in (MessageRole.USER, MessageRole.AGENT):
+        raise HTTPException(
+            status_code=400, detail="Only user/agent messages can be diverged",
+        )
+    # Synthetic anchors (tool-*, interactive-*, sys-*) don't map to a JSONL
+    # entry uuid; NULL means the message never echoed through the JSONL.
+    if not msg.jsonl_uuid or not _CC_UUID_RE.match(msg.jsonl_uuid):
+        raise HTTPException(
+            status_code=400,
+            detail="This message has no session anchor — cannot diverge here",
+        )
+
+    ad = getattr(request.app.state, "agent_dispatcher", None)
+    if not ad:
+        raise HTTPException(status_code=503, detail="Agent dispatcher not ready")
+
+    _check_project_capacity(db, agent.project)
+
+    body = {}
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        pass
+    purpose = (body.get("purpose") or "").strip() if isinstance(body, dict) else ""
+
+    # Candidate session dirs, paired with the cwd claude must launch in so
+    # `--resume` encodes the same project dir (worktree sessions live in the
+    # worktree-encoded dir — see resume_agent's launch_cwd handling).
+    candidates = [(session_source_dir(os.path.realpath(project.path)), project.path)]
+    if agent.worktree:
+        wt_path = os.path.join(project.path, ".claude", "worktrees", agent.worktree)
+        if os.path.isdir(wt_path):
+            candidates.append(
+                (session_source_dir(os.path.realpath(wt_path)), wt_path)
+            )
+
+    # Current session first, then rotated-out predecessors (pre-compact /
+    # pre-clear transcripts) — each JSONL is independently resumable.
+    sids = [agent.session_id] if agent.session_id else []
+    history = (
+        db.query(CCSession)
+        .filter(
+            CCSession.agent_id == agent_id,
+            CCSession.is_subagent_session == False,  # noqa: E712
+        )
+        .order_by(CCSession.started_at.desc())
+        .all()
+    )
+    sids += [r.session_id for r in history if r.session_id not in sids]
+
+    include_target = msg.role == MessageRole.AGENT
+    new_sid = str(_uuid.uuid4())
+    forked = None
+    launch_cwd = session_dir = src_path = None
+    for sid in sids:
+        for sdir, cwd in candidates:
+            path = os.path.join(sdir, f"{sid}.jsonl")
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    lines = [ln.rstrip("\n") for ln in f]
+            except OSError as e:
+                logger.warning("diverge: failed to read %s: %s", path, e)
+                continue
+            forked = fork_session_lines(lines, msg.jsonl_uuid, include_target, new_sid)
+            if forked is not None:
+                launch_cwd, session_dir, src_path = cwd, sdir, path
+                break
+        if forked is not None:
+            break
+    if forked is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Could not locate this message in any session file — cannot diverge",
+        )
+
+    new_jsonl = os.path.join(session_dir, f"{new_sid}.jsonl")
+    try:
+        with open(new_jsonl, "w", encoding="utf-8") as f:
+            f.write("\n".join(forked) + "\n")
+    except OSError as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to write forked session file: {e}",
+        )
+
+    agent_hex = _allocate_agent_id(db)
+
+    # Pre-write .owner so the SessionStart hook binds the resumed sid to the
+    # new agent (mirrors launch_tmux_agent / convert-and-adopt).
+    try:
+        _write_session_owner(session_dir, new_sid, agent_hex)
+    except OSError as e:
+        logger.warning("diverge: pre-write .owner failed: %s", e)
+
+    cmd_parts = [CLAUDE_BIN, "--output-format", "stream-json", "--verbose"]
+    if agent.skip_permissions:
+        cmd_parts.append("--dangerously-skip-permissions")
+    if agent.model:
+        cmd_parts += ["--model", _model_for_cli(agent.model)]
+    if agent.effort:
+        cmd_parts += ["--effort", agent.effort]
+    if agent.worktree:
+        cmd_parts += ["--worktree", agent.worktree]
+    cmd_parts += ["--resume", new_sid]
+    claude_cmd = " ".join(shlex.quote(p) for p in cmd_parts)
+
+    _preflight_claude_project(project.path)
+    tmux_name = tmux_session_name(agent_hex)
+    try:
+        pane_id = await asyncio.to_thread(
+            _create_tmux_claude_session,
+            tmux_name, launch_cwd, claude_cmd, agent_hex,
+        )
+    except Exception as e:
+        logger.exception("diverge: tmux launch failed")
+        _safe_unlink(new_jsonl)
+        raise HTTPException(status_code=500, detail=f"tmux launch failed: {e}")
+
+    try:
+        new_agent = Agent(
+            id=agent_hex,
+            project=agent.project,
+            name=(purpose or f"Diverge: {agent.name}")[:200],
+            mode=agent.mode,
+            status=AgentStatus.IDLE,
+            model=agent.model,
+            effort=agent.effort,
+            worktree=agent.worktree,
+            skip_permissions=agent.skip_permissions,
+            timeout_seconds=agent.timeout_seconds,
+            cli_sync=True,
+            session_id=new_sid,
+            tmux_pane=pane_id,
+            last_message_preview="Diverged conversation",
+            last_message_at=datetime.now(timezone.utc),
+        )
+        db.add(new_agent)
+        # Agent row must be flushed before the Task references it (agent_id
+        # FK); task_id is backfilled after — same circular-FK dance as
+        # launch_tmux_agent.
+        db.flush()
+
+        # Task: created when a purpose was given or the source is task-bound.
+        # Panel attributes inherit from the source task (fallback: source agent).
+        src_task = db.get(Task, agent.task_id) if agent.task_id else None
+        new_task = None
+        if purpose or src_task:
+            title = purpose or f"Diverge: {src_task.title if src_task and src_task.title else agent.name}"
+            new_task = Task(
+                title=title[:300],
+                description=(
+                    f"Diverged from agent {agent.id} ({agent.name}) "
+                    f"at message {message_id}."
+                ),
+                project_name=agent.project,
+                priority=src_task.priority if src_task else 0,
+                status=TaskStatus.EXECUTING,
+                agent_id=agent_hex,
+                worktree_name=src_task.worktree_name if src_task else agent.worktree,
+                branch_name=src_task.branch_name if src_task else None,
+                model=(src_task.model if src_task else None) or agent.model,
+                effort=(src_task.effort if src_task else None) or agent.effort,
+                skip_permissions=agent.skip_permissions,
+                use_worktree=src_task.use_worktree if src_task else bool(agent.worktree),
+                use_tmux=True,
+                timeout_seconds=src_task.timeout_seconds if src_task else agent.timeout_seconds,
+                started_at=_utcnow(),
+            )
+            db.add(new_task)
+            db.flush()
+            new_agent.task_id = new_task.id
+
+        db.commit()
+    except Exception:
+        # Don't leave an orphan claude pane + forked JSONL behind.
+        db.rollback()
+        logger.exception("diverge: DB registration failed, cleaning up")
+        _graceful_kill_tmux(pane_id, tmux_name)
+        _safe_unlink(new_jsonl)
+        _safe_unlink(os.path.join(session_dir, f"{new_sid}.owner"))
+        raise HTTPException(
+            status_code=500, detail="Failed to register diverged agent",
+        )
+    db.refresh(new_agent)
+
+    # Import the truncated transcript synchronously so the diverged chat
+    # shows the inherited history immediately. The SyncContext is created
+    # inside the loop task, so poll briefly until the drain can run.
+    ad.start_session_sync(agent_hex, new_sid, project.path, cwd=launch_cwd)
+    drained = False
+    for _ in range(30):
+        try:
+            if await ad._drain_session_sync(agent_hex):
+                drained = True
+                break
+        except Exception:
+            logger.exception("diverge: history drain failed for %s", agent_hex)
+            break
+        await asyncio.sleep(0.1)
+    if not drained:
+        logger.warning("diverge: initial drain did not run for agent %s", agent_hex)
+    # No status write here: the forked transcript ends with an interrupt
+    # marker (session_fork), so the status deriver lands on IDLE from JSONL
+    # truth alone — same single path as a live ESC.
+    db.refresh(new_agent)
+
+    logger.info(
+        "diverge: agent %s msg %s (%s, include=%s) → agent %s sid %s "
+        "(%d lines from %s, task=%s)",
+        agent_id, message_id, msg.role.value, include_target, agent_hex,
+        new_sid[:12], len(forked), src_path, new_task.id if new_task else "none",
+    )
+    asyncio.ensure_future(
+        emit_agent_update(new_agent.id, new_agent.status.value, new_agent.project)
+    )
+    if new_task:
+        asyncio.ensure_future(emit_task_update(
+            new_task.id, new_task.status.value, new_task.project_name or "",
+            title=new_task.title,
+        ))
+    return AgentOut.model_validate(new_agent)
 
 
 # ---- Interactive Answer (AskUserQuestion / ExitPlanMode via tmux) ----
@@ -3768,9 +3995,7 @@ async def answer_agent_interactive(
     db: Session = Depends(get_db),
 ):
     """Answer an AskUserQuestion or approve/reject ExitPlanMode via tmux keys."""
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if agent.status not in (AgentStatus.IDLE, AgentStatus.EXECUTING, AgentStatus.IDLE):
         raise HTTPException(status_code=400, detail=f"Agent is {agent.status}, not in interactive state")
 
@@ -4021,9 +4246,7 @@ async def send_escape_to_agent(agent_id: str, request: Request, db: Session = De
     """Send Escape key to the agent's tmux pane to dismiss interactive prompts."""
     import time
 
-    agent = db.get(Agent, agent_id)
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    agent = get_agent_or_404(db, agent_id)
     if not agent.tmux_pane:
         raise HTTPException(status_code=400, detail="Agent has no tmux pane")
 

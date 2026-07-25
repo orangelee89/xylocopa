@@ -26,6 +26,7 @@ from jsonl_parser import (  # noqa: E402
     parse_session_turns,
     strip_agent_preamble,
 )
+from utils import truncate  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuration — all from env vars, no config.py import
@@ -36,6 +37,9 @@ XYLOCOPA_ROOT = os.environ.get(
 )
 DB_PATH = os.path.join(XYLOCOPA_ROOT, "data", "orchestrator.db")
 CLAUDE_HOME = os.path.expanduser(os.environ.get("CLAUDE_HOME", "~/.claude"))
+
+# Max chars of one message/turn in MCP read outputs before truncation
+TURN_CONTENT_MAX_CHARS = 3000
 
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger("xylocopa.mcp")
@@ -117,6 +121,8 @@ server = FastMCP(
         "- probe:   probe_create, probe_list, probe_get, probe_update "
         "(event-driven chat wake-up; probes wake a target chat when an "
         "external webhook fires)\n"
+        "- webapp:  webapp_present, webapp_list (interactive web-app "
+        "cards in chat — see section below)\n"
         "- system:  system_health\n"
         "- aliases (kept for back-compat, prefer the domain-prefixed names): "
         "list_sessions, read_session, create_task, update_task, "
@@ -142,7 +148,36 @@ server = FastMCP(
         "## File handling\n"
         "When generating or referencing media files (images, videos, plots), "
         "save them inside the project directory so the web UI can display "
-        "them. Files in /tmp/ or other external paths cannot be previewed."
+        "them. Files in /tmp/ or other external paths cannot be previewed.\n\n"
+
+        "## Interactive web apps (webapp_present / webapp_list)\n"
+        "You can hand the user a tappable card in this chat that opens an "
+        "interactive web app fullscreen (sandboxed iframe; mouse and touch "
+        "work; console output appears in a built-in debug drawer). Call "
+        "webapp_present — file paths mentioned in plain message text do "
+        "NOT create cards. Prefer this over rendering videos/images "
+        "whenever the deliverable is interactive: data explorers, plots "
+        "with controls, 3D/point-cloud viewers, demos, training "
+        "dashboards.\n"
+        "Three kinds, auto-detected from target:\n"
+        "- static — project-relative .html entry you wrote. Assets/data "
+        "must use RELATIVE paths (./app.js, ./data.json); Vite builds "
+        "need base:'./'. Reusable viewers go in webapps/<name>/ at the "
+        "project root, committed to git.\n"
+        "- port — a localhost service (TensorBoard, vite dev). Proxied "
+        "with the prefix stripped, so root-served apps work as-is. Only "
+        "for cookie-less services: apps with login sessions (wandb local, "
+        "jupyter, grafana) break in the credential-less sandbox — present "
+        "those as url instead.\n"
+        "- url — an external or cookie-authenticated dashboard (wandb.ai, "
+        "wandb local, jupyter). Opens in a new tab with normal cookies; "
+        "most such sites forbid iframe embedding anyway.\n"
+        "Lifecycle: a port app belongs to the agent that presents it — its "
+        "server process is killed when that agent stops. Always launch your "
+        "OWN instance on a free port; never point a card at a port another "
+        "agent registered. Reuse viewer CODE, not live services: check "
+        "webapp_list / webapps/<name>/ for an existing viewer before "
+        "building a new one, then start a fresh instance of it."
     ),
 )
 
@@ -327,8 +362,7 @@ def _read_from_display(
         ts = (entry.get("created_at") or "")[:19]
         content = entry.get("content") or ""
 
-        if len(content) > 3000:
-            content = content[:3000] + "\n... (truncated)"
+        content = truncate(content, TURN_CONTENT_MAX_CHARS)
 
         lines.append(f"**[{role}]** {ts}")
         lines.append(content)
@@ -403,8 +437,7 @@ def _read_from_jsonl(
             if summary:
                 content = summary
 
-        if len(content) > 3000:
-            content = content[:3000] + "\n... (truncated)"
+        content = truncate(content, TURN_CONTENT_MAX_CHARS)
 
         lines.append(f"**[{role_label}]** {ts}")
         lines.append(content)
@@ -470,15 +503,18 @@ def task_create(
       model:
         - claude-haiku-4-5-20251001  → trivial scripts, single-file edits,
                                        no cross-module reasoning needed
-        - claude-sonnet-4-6           → most implementation work: bug fixes,
+        - claude-sonnet-5             → most implementation work: bug fixes,
                                        small features, refactors with clear
                                        scope, frontend tweaks
         - claude-opus-4-6             → architectural decisions, multi-file
                                        redesigns, debugging across layers,
                                        anything needing deep reasoning
         - claude-opus-4-7             → same as 4-6, a newer tier
-        - claude-opus-4-8             → latest tier; prefer for
-                                       highest-stakes work
+        - claude-opus-4-8             → previous Opus tier; high-stakes work
+        - claude-opus-5               → latest Opus tier; same price as 4.8,
+                                       go-to for complex agentic coding
+        - claude-fable-5              → most capable; flagship for the
+                                       hardest tasks (~2x cost of Opus)
 
       effort:
         - low      → < 1 hour, well-scoped (~30 lines or contained tweak)
@@ -502,8 +538,9 @@ def task_create(
     # Lazy imports so read-only callers don't pay the cost
     from pydantic import ValidationError
 
-    from models import Project, Task, TaskStatus
+    from models import Project, TaskStatus
     from schemas import TaskCreate
+    from task_service import build_task
 
     inferred_from_cwd = False
 
@@ -553,18 +590,7 @@ def task_create(
         except ValidationError as e:
             return f"Validation error:\n{e}"
 
-        task = Task(
-            title=payload.title,
-            description=payload.description,
-            project_name=payload.project_name,
-            model=payload.model,
-            effort=payload.effort,
-            priority=payload.priority,
-            skip_permissions=payload.skip_permissions,
-            use_worktree=payload.use_worktree,
-            use_tmux=payload.use_tmux,
-            status=TaskStatus.INBOX,
-        )
+        task = build_task(payload, status=TaskStatus.INBOX)
         db.add(task)
         db.commit()
         task_id = task.id
@@ -606,8 +632,8 @@ def task_update(
         project: New project name. Must exist in the Project table.
             Empty = leave unchanged.
         model: New Claude model id (claude-haiku-4-5-20251001 |
-            claude-sonnet-4-6 | claude-opus-4-6 | claude-opus-4-7 |
-            claude-opus-4-8).
+            claude-sonnet-5 | claude-opus-4-6 | claude-opus-4-7 |
+            claude-opus-4-8 | claude-opus-5 | claude-fable-5).
             Empty = leave unchanged.
         effort: New effort level (low|medium|high|xhigh|max).
             Empty = leave unchanged.
@@ -1809,6 +1835,285 @@ def _lookup_agent(db: sqlite3.Connection, identifier: str) -> dict | None:
         (f"{identifier}%",),
     ).fetchone()
     return row
+
+
+# ---------------------------------------------------------------------------
+# Web app tools — present interactive deliverables as tappable cards in chat
+# ---------------------------------------------------------------------------
+
+_WEBAPP_KINDS = ("static", "port", "url")
+
+
+def _webapp_resolve_agent(sess, agent_id: str = ""):
+    """Resolve the calling agent → (Agent, error_string).
+
+    Order: explicit agent_id → $TMUX_PANE pane match (authoritative, same
+    rationale as hook resolution — XY_AGENT_ID leaks via env inheritance
+    into unrelated panes) → $XY_AGENT_ID as fallback.
+    """
+    from models import Agent
+
+    if agent_id:
+        a = sess.get(Agent, agent_id)
+        if a is None:
+            return None, f"Error: agent {agent_id} not found."
+        return a, None
+    pane = os.environ.get("TMUX_PANE", "").strip()
+    if pane:
+        a = sess.query(Agent).filter(Agent.tmux_pane == pane).first()
+        if a is not None:
+            return a, None
+    env_id = os.environ.get(
+        "XY_AGENT_ID", os.environ.get("AHIVE_AGENT_ID", "")).strip()
+    if env_id:
+        a = sess.get(Agent, env_id)
+        if a is not None:
+            return a, None
+    return None, ("Error: could not identify the calling agent "
+                  "(no TMUX_PANE / XY_AGENT_ID match). Pass agent_id explicitly.")
+
+
+def _port_proxy_sig(project: str, port: int) -> str:
+    """Stable capability signature — mirrors routers/preview.py port_proxy_sig."""
+    import hmac
+
+    conn = _get_db()
+    try:
+        row = conn.execute(
+            "SELECT value FROM system_config WHERE key='jwt_secret'").fetchone()
+    finally:
+        conn.close()
+    secret = row["value"]
+    msg = f"preview-port:{project}:{port}".encode()
+    return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def _ping_emit_message(message_id: str) -> None:
+    """Best-effort instant-refresh ping; the UI's 5s poll covers failures."""
+    import urllib.request
+
+    port = os.environ.get("PORT", "8080").strip()
+    req = urllib.request.Request(
+        f"http://localhost:{port}/api/hooks/emit-message",
+        data=json.dumps({"message_id": message_id}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception as e:  # noqa: BLE001 — fire-and-forget by design
+        logger.debug("emit-message ping failed: %s", e)
+
+
+@server.tool()
+def webapp_present(target: str, title: str = "", description: str = "",
+                   kind: str = "", agent_id: str = "") -> str:
+    """Present an interactive web app as a tappable card in this chat.
+
+    The user taps the card to open the app fullscreen in a sandboxed
+    iframe (mouse + touch work; console output and uncaught errors appear
+    in a built-in debug drawer). Prefer this over rendering videos/images
+    whenever the deliverable is interactive: data explorers, plots with
+    controls, 3D/point-cloud viewers, demos, parameter playgrounds,
+    training dashboards. Plain .html paths mentioned in chat text do NOT
+    create cards — this tool is the only way to present one.
+
+    Also registers the app in the project's web-app registry (see
+    webapp_list) so future agents can discover and reuse the viewer
+    code. Port apps are NOT reusable as live services: the server
+    process is killed when the presenting agent stops, and presenting
+    a port transfers registry ownership to the caller.
+
+    Args:
+        target: One of (kind auto-detected):
+            - project-relative path to an .html entry, e.g.
+              "webapps/pointcloud-viewer/index.html"  → static app
+            - a localhost port number, e.g. "6006"    → proxied service
+              (TensorBoard, vite dev, any 127.0.0.1 HTTP server)
+            - an external URL, e.g. a wandb run page  → opens in new tab
+              (most external sites forbid iframe embedding)
+        title: Short human label shown on the card.
+        description: One-liner shown in webapp_list (what it does, what
+            data it expects).
+        kind: Override auto-detection: "static" | "port" | "url".
+        agent_id: Target chat. Defaults to the calling agent's own chat.
+
+    Static-app conventions:
+        - Assets and data must use RELATIVE paths (./app.js, ./data.json);
+          Vite builds need base:'./'. fetch()/XHR to relative URLs works,
+          including preflighted requests.
+        - Reusable viewers belong in webapps/<name>/ at the project root,
+          committed to git, data alongside (webapps/<name>/data/).
+        - Check webapp_list FIRST before building a new viewer.
+        - Uncaught sync exceptions show as muted 'Script error' in the
+          drawer — report failures via console.error for full detail.
+
+    Port conventions:
+        - The proxy strips its prefix: the service sees root-relative
+          requests, so root-served apps (TensorBoard, python -m
+          http.server) work unmodified.
+        - The returned proxy prefix is stable — safe to reuse across
+          service restarts.
+        - Launch your OWN server on a FREE port (a bind failure means
+          taken — pick another; ports in webapp_list may be dead, the
+          registry outlives processes). Never present a port whose
+          service another agent is still running: the process dies
+          when ITS presenting agent stops.
+        - Cookie-less services only. The sandbox is credential-less by
+          design, so login-session apps (wandb local, jupyter, grafana)
+          render blank or hit a login wall when embedded — present those
+          as kind="url" pointing at http://<host>:<port>/... instead.
+    """
+    target = (target or "").strip()
+    if not target:
+        return "Error: target is required."
+    kind = (kind or "").strip().lower()
+    if not kind:
+        if re.match(r"^https?://", target):
+            kind = "url"
+        elif target.isdigit():
+            kind = "port"
+        else:
+            kind = "static"
+    if kind not in _WEBAPP_KINDS:
+        return f"Error: kind must be one of {_WEBAPP_KINDS}."
+
+    from urllib.parse import quote
+
+    from models import Message, MessageRole, MessageStatus, Project, WebApp
+    from utils import utcnow as _utcnow
+
+    sess = _get_write_session()
+    try:
+        agent, err = _webapp_resolve_agent(sess, agent_id)
+        if err:
+            return err
+        project = agent.project
+        proj = sess.get(Project, project)
+        if proj is None:
+            return f"Error: project {project} not found."
+
+        meta = {"kind": kind, "target": target, "project": project,
+                "title": title, "description": description}
+        hint = ""
+        if kind == "static":
+            ppath = os.path.realpath(proj.path)
+            t = target
+            if t.startswith("/"):
+                rt = os.path.realpath(t)
+                if not rt.startswith(ppath + "/"):
+                    return (f"Error: {target} is outside project {project} "
+                            f"({proj.path}) — static apps must live inside "
+                            f"the project directory.")
+                t = rt[len(ppath) + 1:]
+            target = t.lstrip("./") or t
+            meta["target"] = target
+            if not os.path.isfile(os.path.join(ppath, target)):
+                return (f"Error: {target} not found in project {project}. "
+                        f"Create the file first.")
+        elif kind == "port":
+            port = int(target)
+            if not 1024 <= port <= 65535:
+                return "Error: port must be in 1024-65535."
+            backend_port = int(os.environ.get("PORT", "8080"))
+            if port == backend_port:
+                return "Error: cannot proxy the orchestrator's own port."
+            src = f"/api/preview/p/{_port_proxy_sig(project, port)}/{quote(project)}/{port}/"
+            meta["src"] = src
+            hint = (f"\n- Stable proxy prefix: `{src}`\n"
+                    f"- Prefix is stripped when proxying — root-served apps "
+                    f"(TensorBoard, http.server) work as-is; vite dev needs "
+                    f"base:'./'.")
+        else:
+            meta["src"] = target
+
+        now = _utcnow()
+        row = sess.query(WebApp).filter_by(
+            project=project, kind=kind, target=target).first()
+        if row is None:
+            row = WebApp(project=project, kind=kind, target=target,
+                         title=title, description=description,
+                         created_by_agent=agent.id, last_presented_at=now)
+            sess.add(row)
+        else:
+            if title:
+                row.title = title
+            if description:
+                row.description = description
+            # Last presenter owns the process: ports get recycled, and the
+            # reaper kills by creator — without this transfer, a new server
+            # launched on a previously-registered port would be reaped as
+            # an orphan of the old (stopped) creator.
+            row.created_by_agent = agent.id
+            row.last_presented_at = now
+
+        label = title or (f"localhost:{target}" if kind == "port" else target)
+        msg = Message(
+            agent_id=agent.id,
+            role=MessageRole.AGENT,
+            content=f"🖥️ Web app: {label}",
+            status=MessageStatus.COMPLETED,
+            source="mcp",
+            kind="webapp",
+            jsonl_uuid=f"mcp-webapp-{os.urandom(6).hex()}",
+            meta_json=json.dumps({"webapp": meta}),
+            created_at=now,
+            completed_at=now,
+        )
+        sess.add(msg)
+        sess.commit()
+        sess.refresh(msg)
+        _ping_emit_message(msg.id)
+        return (f"Web app card posted to chat (message {msg.id}, kind={kind}).\n"
+                f"- Registered: {project} / {kind} / {target}\n"
+                f"- The user can tap the card to open it.{hint}")
+    finally:
+        sess.close()
+
+
+@server.tool()
+def webapp_list(project: str = "") -> str:
+    """List registered web apps (interactive viewers, dashboards, demos).
+
+    Check this BEFORE building a new viewer — the CODE may already exist
+    (webapps/<name>/). static entries can be re-presented as-is; for port
+    entries launch a FRESH instance on a free port and present that — a
+    port's process dies with its presenting agent, so never point a card
+    at another agent's live port.
+
+    Args:
+        project: Project name. Empty = infer from the calling agent,
+            falling back to all projects.
+    """
+    from models import WebApp
+
+    sess = _get_write_session()
+    try:
+        q = sess.query(WebApp)
+        if not project:
+            agent, _err = _webapp_resolve_agent(sess)
+            if agent is not None:
+                project = agent.project
+        if project:
+            q = q.filter(WebApp.project == project)
+        rows = q.order_by(WebApp.last_presented_at.desc().nulls_last()).all()
+        if not rows:
+            scope = f"project `{project}`" if project else "any project"
+            return (f"No web apps registered for {scope}. "
+                    f"Present one with webapp_present.")
+        lines = [f"Found {len(rows)} web app(s)"
+                 + (f" in `{project}`" if project else "") + ":\n"]
+        for r in rows:
+            label = r.title or r.target
+            lines.append(f"- **{label}** — kind={r.kind}, target=`{r.target}`"
+                         + (f", project={r.project}" if not project else ""))
+            if r.description:
+                lines.append(f"  {r.description}")
+            if r.last_presented_at:
+                lines.append(f"  last presented: {r.last_presented_at:%Y-%m-%d %H:%M}")
+        return "\n".join(lines)
+    finally:
+        sess.close()
 
 
 # ---------------------------------------------------------------------------

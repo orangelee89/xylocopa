@@ -1486,6 +1486,96 @@ async def get_pending_permissions(agent_id: str, request: Request):
     return pm.get_pending(agent_id)
 
 
+def _internal_worker_lineage(session_id: str) -> str | None:
+    """Classify a pane-less session as Claude-internal rather than user-run.
+
+    Claude Code's daemon architecture (``bg-pty-host`` workers,
+    ``--fork-session`` compact/summary workers, Agent-tool subagents) runs
+    real claude processes with no tmux pane and no agent header, so their
+    SessionStart hooks look exactly like a user CLI started outside tmux —
+    and used to surface as adoptable "not in tmux" entries. Adopting one
+    would kill a live internal worker and resume its session in a fresh
+    tmux session (phantom sessions "out of nowhere").
+
+    Walk /proc for the live process carrying this session id, then inspect
+    it and its ancestors: XY_AGENT_ID in the environment means the tree
+    descends from a managed agent; a ``claude daemon`` / ``bg-pty-host`` /
+    ``--bg-spare`` ancestor means a daemon worker. Neither is adoptable.
+
+    Returns ``{"reason": str, "agent_id": str | None,
+    "resumed_session": str | None}`` — *agent_id* is the XY_AGENT_ID found
+    in the lineage, *resumed_session* the session id this process resumes
+    (``--fork-session --resume <jsonl>``: daemon-side auto-compact forks the
+    agent's own conversation onto a new id). Returns None when nothing
+    internal is found (any /proc read race fails open to the old behavior).
+    """
+    sid = session_id.strip()
+    if not sid:
+        return None
+    try:
+        pids = [int(d) for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return None
+    start = None
+    start_argv: list[bytes] = []
+    sid_b = sid.encode()
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        # Exact argv-token match only: a claude binary invoked with this
+        # session id as its own argument. Substring matching would catch
+        # unrelated processes that merely mention the id (e.g. the hook
+        # sender's own shell), whose environment then misclassifies.
+        if argv and b"claude" in argv[0] and sid_b in argv:
+            start = pid
+            start_argv = argv
+            break
+    if start is None:
+        return None
+
+    resumed = None
+    if b"--fork-session" in start_argv and b"--resume" in start_argv:
+        try:
+            target = start_argv[start_argv.index(b"--resume") + 1].decode()
+            base = os.path.basename(target)
+            resumed = base[:-6] if base.endswith(".jsonl") else base
+        except (IndexError, UnicodeDecodeError):
+            pass
+
+    def _result(reason: str, agent_id: str | None) -> dict:
+        return {"reason": reason, "agent_id": agent_id, "resumed_session": resumed}
+
+    pid = start
+    for _ in range(20):  # bounded ancestor walk
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                for entry in f.read().split(b"\0"):
+                    if entry.startswith(b"XY_AGENT_ID="):
+                        agent = entry[len(b"XY_AGENT_ID="):].decode("utf-8", "ignore").strip()
+                        return _result(f"managed-agent lineage via pid {start}", agent or None)
+        except OSError:
+            pass
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ")
+        except OSError:
+            cmd = b""
+        if b"bg-pty-host" in cmd or b"daemon run" in cmd or b"--bg-spare" in cmd:
+            return _result(f"claude-daemon worker via pid {pid}", None)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(") ", 1)[-1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1:
+            break
+        pid = ppid
+    return None
+
+
 @router.post("/api/hooks/agent-session-start")
 async def hook_agent_session_start(request: Request):
     """Receive SessionStart hook from Claude Code agents.
@@ -1774,6 +1864,48 @@ async def hook_agent_session_start(request: Request):
         # adopt it (the design requires claude to be in a tmux pane on
         # this orchestrator's tmux server).
         if not tmux_pane:
+            # Claude-internal workers (daemon bg-pty hosts, fork-session
+            # compact workers, subagents) are pane-less by construction —
+            # never offer them for adoption.
+            internal = _internal_worker_lineage(session_id)
+            if internal is None and source == "fork":
+                internal = {"reason": "fork-session", "agent_id": None,
+                            "resumed_session": None}
+            if internal:
+                # Daemon-side auto-compact forks a managed agent's OWN
+                # conversation onto a new session id (--fork-session
+                # --resume <current jsonl>) with no agent header. That fork
+                # IS the agent's continuation — rotate the agent onto it so
+                # chat sync follows the live JSONL instead of tailing the
+                # frozen pre-compact file forever.
+                rot_agent_id = internal.get("agent_id")
+                resumed = internal.get("resumed_session")
+                if rot_agent_id and resumed and session_id != resumed:
+                    rot_agent = _db.get(Agent, rot_agent_id)
+                    if rot_agent and rot_agent.session_id == resumed:
+                        ad_rot = getattr(request.app.state, "agent_dispatcher", None)
+                        if ad_rot:
+                            rotated = ad_rot._rotate_agent_session(
+                                rot_agent_id, session_id, matched_proj.path,
+                                worktree=rot_agent.worktree,
+                            )
+                            if rotated:
+                                ad_rot.wake_sync(rot_agent_id)
+                                logger.info(
+                                    "SessionStart hook: fork of agent %s current session %s — rotated to %s (%s)",
+                                    rot_agent_id[:8], resumed[:12],
+                                    session_id[:12], internal.get("reason"),
+                                )
+                                return {}
+                            logger.warning(
+                                "SessionStart hook: fork rotation failed for agent %s → %s",
+                                rot_agent_id[:8], session_id[:12],
+                            )
+                logger.info(
+                    "SessionStart hook: session %s in project %s is Claude-internal (%s) — not adoptable, skipping rejected entry",
+                    session_id[:12], matched_proj.name, internal.get("reason"),
+                )
+                return {}
             from agent_dispatcher import _write_rejected_unlinked_entry
             _write_rejected_unlinked_entry(
                 session_id=session_id,
@@ -1828,3 +1960,39 @@ async def hook_agent_session_start(request: Request):
     logger.info("SessionStart hook: unmanaged session %s → unlinked entry (project=%s, pane=%s)",
                 session_id[:12], matched_proj.name, tmux_pane)
     return {}
+
+
+@router.post("/api/hooks/emit-message")
+async def hook_emit_message(request: Request, db: Session = Depends(get_db)):
+    """Re-emit the new_message WS signal for an MCP-inserted message.
+
+    The MCP server runs as a stdio subprocess outside this process, so it
+    writes Message rows directly to the DB and then pings this endpoint for
+    an instant UI update (the 5s poll covers the failure case). Restricted
+    to kind="webapp" rows, so the unauthenticated hook surface can at worst
+    flush a display file and trigger a redundant refetch.
+    """
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    message_id = (body.get("message_id") or "").strip() if isinstance(body, dict) else ""
+    if not message_id:
+        return {}
+    msg = db.get(Message, message_id)
+    if msg is None or msg.kind != "webapp":
+        return {}
+    agent = db.get(Agent, msg.agent_id)
+    # Flush to the display file before emitting — DB rows are invisible to
+    # the frontend until display_writer writes them, and idle/stopped agents
+    # have no sync loop running to do it for them.
+    from display_writer import flush_agent
+    try:
+        flush_agent(msg.agent_id)
+    except Exception:  # noqa: BLE001 — the WS signal is still worth sending
+        logger.exception("emit-message: flush_agent failed for %s", msg.agent_id[:8])
+    from websocket import emit_new_message
+    await emit_new_message(msg.agent_id, msg.id,
+                           agent.name if agent else "",
+                           agent.project if agent else "")
+    return {"ok": True}

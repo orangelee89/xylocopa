@@ -20,10 +20,11 @@ from schemas import AttemptAgentOut, MessageOut, TaskCreate, TaskDetailOut, Task
 from task_state_machine import can_transition, InvalidTransitionError
 from task_state import TaskStateMachine
 from websocket import emit_task_update, emit_agent_update, emit_agent_created
+from task_service import build_task
 from route_helpers import (
     check_project_capacity, create_tmux_claude_session,
-    generate_worktree_name_local, resolve_project_path,
-    tmux_session_candidates, tmux_session_name,
+    generate_worktree_name_local, get_task_or_404, resolve_project_path,
+    sanitize_worktree_name, tmux_session_candidates, tmux_session_name,
 )
 from utils import utcnow as _utcnow
 
@@ -158,7 +159,10 @@ async def _dispatch_task_tmux(db: Session, task: Task, proj: Project, ad) -> str
     effort = task.effort or "xhigh"
     worktree = None
     if getattr(task, "use_worktree", True):
-        worktree = task.worktree_name or _generate_worktree_name_local(prompt)
+        # Sanitize here too (belt-and-suspenders): heals any already-stored bad
+        # name (e.g. an over-long LLM name) on (re-)dispatch so the launch can't
+        # be rejected by the CLI's 64-char `--worktree` limit.
+        worktree = sanitize_worktree_name(task.worktree_name or _generate_worktree_name_local(prompt))
         task.worktree_name = worktree
         task.branch_name = task.branch_name or f"worktree-{worktree}"
     skip_permissions = getattr(task, "skip_permissions", True)
@@ -323,21 +327,7 @@ async def create_task_v2(body: TaskCreate, db: Session = Depends(get_db)):
             raise HTTPException(400, f"Project not found: {body.project_name}")
         initial_status = TaskStatus.PENDING
 
-    task = Task(
-        title=title,
-        description=body.description,
-        project_name=body.project_name,
-        model=body.model,
-        effort=body.effort,
-        priority=body.priority,
-        skip_permissions=body.skip_permissions,
-        permission_mode=getattr(body, "permission_mode", None),
-        sync_mode=body.sync_mode,
-        use_worktree=body.use_worktree,
-        use_tmux=body.use_tmux,
-        notify_at=body.notify_at,
-        status=initial_status,
-    )
+    task = build_task(body, status=initial_status, title=title)
     db.add(task)
     db.commit()
     db.refresh(task)
@@ -633,9 +623,7 @@ async def list_tasks_v2(
 @router.get("/api/v2/tasks/{task_id}", response_model=TaskDetailOut)
 async def get_task_v2(task_id: str, db: Session = Depends(get_db)):
     """Get task detail with agent conversation if assigned."""
-    task = db.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "Task not found")
+    task = get_task_or_404(db, task_id)
     conversation = []
     if task.agent_id:
         msgs = (
@@ -799,9 +787,7 @@ async def reorder_tasks_v2(body: dict, db: Session = Depends(get_db)):
 @router.put("/api/v2/tasks/{task_id}", response_model=TaskOut)
 async def update_task_v2(task_id: str, body: TaskUpdate, db: Session = Depends(get_db)):
     """Update task fields. Only allowed for INBOX/PLANNING tasks."""
-    task = db.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "Task not found")
+    task = get_task_or_404(db, task_id)
     # Note is editable regardless of status
     if "note" in body.model_fields_set:
         task.note = body.note
@@ -853,9 +839,7 @@ async def dispatch_task_v2(task_id: str, request: Request, db: Session = Depends
     Creates a tmux agent and moves the task to EXECUTING.
     Returns the task with agent_id set so the frontend can navigate immediately.
     """
-    task = db.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "Task not found")
+    task = get_task_or_404(db, task_id)
     if not task.project_name:
         raise HTTPException(400, "Task requires a project_name before dispatch")
     if not task.title:
@@ -923,9 +907,7 @@ async def dispatch_task_v2(task_id: str, request: Request, db: Session = Depends
 @router.post("/api/v2/tasks/{task_id}/cancel", response_model=TaskOut)
 async def cancel_task_v2(task_id: str, request: Request, db: Session = Depends(get_db)):
     """Cancel a task. Stops agent if running."""
-    task = db.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "Task not found")
+    task = get_task_or_404(db, task_id)
     if not can_transition(task.status, TaskStatus.CANCELLED):
         raise HTTPException(409, f"Invalid task transition: {task.status.value} -> cancelled (task {task.id})")
     ad = getattr(request.app.state, "agent_dispatcher", None)
@@ -953,9 +935,7 @@ async def cancel_task_v2(task_id: str, request: Request, db: Session = Depends(g
 @router.post("/api/v2/tasks/{task_id}/complete", response_model=TaskOut)
 async def complete_task_v2(task_id: str, request: Request, db: Session = Depends(get_db)):
     """Manually complete a task. Stops agent and marks COMPLETE."""
-    task = db.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "Task not found")
+    task = get_task_or_404(db, task_id)
     if not can_transition(task.status, TaskStatus.COMPLETE):
         raise HTTPException(409, f"Cannot complete task in {task.status.value} state")
     ad = getattr(request.app.state, "agent_dispatcher", None)
@@ -974,9 +954,7 @@ async def complete_task_v2(task_id: str, request: Request, db: Session = Depends
 @router.post("/api/v2/tasks/{task_id}/regenerate-summary", response_model=TaskOut)
 async def regenerate_task_summary(task_id: str, db: Session = Depends(get_db)):
     """Manually re-trigger retry summary generation for a task."""
-    task = db.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "Task not found")
+    task = get_task_or_404(db, task_id)
     if task.attempt_number < 2:
         raise HTTPException(409, "No previous attempt to summarize")
 
@@ -1043,10 +1021,10 @@ async def generate_worktree_name(request: Request):
             max_tokens=30,
             temperature=0.3,
         )
-        name = resp.choices[0].message.content.strip().lower()
-        name = re.sub(r"[^a-z0-9-]", "-", name).strip("-")
-        name = re.sub(r"-+", "-", name)
-        return {"name": name or _generate_worktree_name_local(prompt)}
+        name = sanitize_worktree_name(resp.choices[0].message.content)
+        if name == "task":  # LLM gave nothing usable — fall back to prompt-derived name
+            name = _generate_worktree_name_local(prompt)
+        return {"name": name}
     except Exception as e:
         logger.warning("Worktree name generation failed: %s", e)
         return {"name": _generate_worktree_name_local(prompt)}

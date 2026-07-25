@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from config import CORS_ORIGINS, PROJECT_CONFIGS_PATH, CC_MODEL, VALID_MODELS
+from config import CORS_ORIGINS, PORT, PROJECT_CONFIGS_PATH, CC_MODEL, VALID_MODELS
 from database import SessionLocal, get_db, init_db
 from log_config import setup_logging
 from models import Agent, Project, Task, TaskStatus, AgentStatus
@@ -191,7 +191,7 @@ async def lifespan(app: FastAPI):
     """Startup and shutdown events."""
     import socket
 
-    port = int(os.environ.get("PORT", 8080))
+    port = PORT
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -211,7 +211,7 @@ async def lifespan(app: FastAPI):
     # Ensure a tmux server is running before any agent resume/launch.
     #
     # Root cause (confirmed May 2026): tmux servers forked from pm2's
-    # systemd cgroup (system.slice/pm2-jyao073.service) are killed by
+    # systemd cgroup (system.slice/pm2-<user>.service) are killed by
     # systemd at cold boot.  The fix is a dedicated user service
     # (xylocopa-tmux.service) that starts the tmux server with
     # exit-empty=off in the user slice, isolated from pm2's cgroup.
@@ -378,6 +378,18 @@ async def lifespan(app: FastAPI):
     app.state.git_manager = gm
     agent_dispatch_task = asyncio.create_task(agent_dispatcher.run())
     logger.info("Dispatcher started")
+
+    # Reap port-webapp processes orphaned by agents that stopped while the
+    # server was down (or before reap-on-stop existed).
+    try:
+        from webapp_reaper import reap_orphan_webapps
+        _db_reap = SessionLocal()
+        try:
+            reap_orphan_webapps(_db_reap)
+        finally:
+            _db_reap.close()
+    except Exception:
+        logger.exception("startup webapp orphan sweep failed")
 
     # Start session cache loop
     from session_cache import run_session_cache_loop
@@ -625,7 +637,11 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
+    # "null" is the literal Origin sent by sandboxed preview iframes (opaque
+    # origin) — needed so their XHR/fetch preflights (e.g. TensorBoard's
+    # custom request headers) pass. Safe: allow_credentials is False and the
+    # session JWT lives in localStorage, unreachable from an opaque origin.
+    allow_origins=CORS_ORIGINS + ["null"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -694,7 +710,7 @@ async def hook_request_logger(request: Request, call_next):
     return response
 
 
-_AUTH_EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/api/cert", "/api/webclip", "/api/hooks/", "/api/debug/auth-diag", "/api/debug/clear-cache", "/api/debug/mem-introspect", "/api/push/ack", "/api/probe-trigger/")
+_AUTH_EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/api/cert", "/api/webclip", "/api/hooks/", "/api/debug/auth-diag", "/api/debug/clear-cache", "/api/debug/mem-introspect", "/api/push/ack", "/api/probe-trigger/", "/api/preview/t/", "/api/preview/p/")
 
 
 @app.middleware("http")
@@ -762,6 +778,7 @@ from routers.hooks import router as hooks_router
 from routers.agents import router as agents_router
 from routers.git import router as git_router
 from routers.files import router as files_router
+from routers.preview import router as preview_router
 from routers.push import router as push_router
 from routers.workers import router as workers_router
 from routers.logs import router as logs_router
@@ -769,6 +786,7 @@ from routers.skills import router as skills_router
 from routers.stats import router as stats_router
 from routers.bookmarks import router as bookmarks_router
 from routers.probes import router as probes_router
+from routers.terminal import router as terminal_router
 
 app.include_router(auth_router)
 app.include_router(system_router)
@@ -778,6 +796,7 @@ app.include_router(hooks_router)
 app.include_router(agents_router)
 app.include_router(git_router)
 app.include_router(files_router)
+app.include_router(preview_router)
 app.include_router(push_router)
 app.include_router(workers_router)
 app.include_router(logs_router)
@@ -785,3 +804,4 @@ app.include_router(skills_router)
 app.include_router(stats_router)
 app.include_router(bookmarks_router)
 app.include_router(probes_router)
+app.include_router(terminal_router)

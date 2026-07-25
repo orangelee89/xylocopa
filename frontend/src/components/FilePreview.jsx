@@ -452,6 +452,7 @@ export default function FileAttachments({ attachments, compact }) {
           onClose={() => setLightbox(null)}
         />
       )}
+
     </div>
   );
 }

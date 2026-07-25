@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import case, func, update, text
 from sqlalchemy.orm import Session
 
-from config import CC_MODEL, CLAUDE_HOME, PROJECT_CONFIGS_PATH, VALID_MODELS
+from config import CC_MODEL, CLAUDE_HOME, PROJECT_CONFIGS_PATH, SUMMARY_MODEL, VALID_MODELS
 from database import SessionLocal, get_db
 from models import (
     Agent, AgentInsightSuggestion, AgentStatus, Message, MessageRole,
@@ -33,7 +33,7 @@ from schemas import (
 )
 from route_helpers import (
     resolve_project_path, check_project_capacity, compute_successor_id,
-    enrich_agent_briefs,
+    enrich_agent_briefs, get_project_or_404,
     API_REQUEST_TIMEOUT, SUBPROCESS_STRIP_VARS,
     subprocess_clean_env, graceful_kill_tmux,
     graceful_kill_tmux_agent, tmux_session_candidates,
@@ -367,7 +367,7 @@ Here is recent agent activity in this project (last 50 messages):
         _t0 = _time.monotonic()
         result = subprocess.run(
             [CLAUDE_BIN, "-p", prompt, "--output-format", "text",
-             "--no-session-persistence"],
+             "--no-session-persistence", "--model", CC_MODEL],
             capture_output=True, text=True, timeout=600,
             cwd="/tmp",
             env=subprocess_clean_env(),
@@ -571,7 +571,7 @@ Here are today's conversations (with timestamps):
         _t0 = _time.monotonic()
         result = subprocess.run(
             [CLAUDE_BIN, "-p", "-", "--output-format", "text",
-             "--no-session-persistence"],
+             "--no-session-persistence", "--model", SUMMARY_MODEL],
             input=prompt,
             capture_output=True, text=True, timeout=600,
             cwd="/tmp",
@@ -717,9 +717,9 @@ ALWAYS respond in English regardless of the source language.
 STRICT RULES:
 1. Output ONLY numbered insights — no preamble, no explanation, no markdown fences.
 2. Focus on: architectural decisions, bug root causes & fixes, design choices, gotchas, and lessons learned.
-3. Omit routine/trivial activity. Only include things worth remembering for future work.
+3. Omit routine/trivial activity. Only include things worth remembering for future work — if an insight is obvious from reading the code or restates what the task asked for, drop it.
 4. Each insight must be self-contained — readable without the original conversation.
-5. Max 15 items. Be concise but specific — include file names, function names, concrete details.
+5. Max 8 items, ONE sentence each. Prefer fewer, denser items over many shallow ones — include file names, function names, concrete details, but no elaboration beyond the single sentence.
 6. CRITICAL — each insight must be PARALLEL and INDEPENDENT, not sequential. Do NOT write narrative steps like "First did X, then Y, finally Z". Each numbered item should be an atomic, standalone fact or lesson that can be retrieved individually. Bad: "Refactored auth module, then updated tests, then fixed CI". Good: separate items — "Auth module refactored to use middleware pattern (`auth.py`)" / "Auth test suite updated for new middleware API" / "CI config fixed: missing env var `AUTH_SECRET`".
 7. Write insights in English even if the source conversation is in another language.
 
@@ -733,7 +733,7 @@ Agent: {agent_name} | Task: {task_title}
             # Popen (not run) so cancel_insight_run can terminate the proc mid-flight.
             proc = subprocess.Popen(
                 [CLAUDE_BIN, "-p", "-", "--output-format", "text",
-                 "--no-session-persistence"],
+                 "--no-session-persistence", "--model", SUMMARY_MODEL],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True,
                 cwd="/tmp",
@@ -792,8 +792,10 @@ Agent: {agent_name} | Task: {task_title}
 
         if _is_insight_cancelled(agent_id):
             return
-        if not raw_output:
-            logger.info("Claude returned empty output for agent %s summary", agent_id)
+        # CC prints the literal string "Execution error" (rc=0) when the
+        # inner API call fails — that's a failure, not a summary.
+        if not raw_output or raw_output == "Execution error":
+            logger.info("Claude returned empty/error output for agent %s summary", agent_id)
             _set_insight_status(agent_id, "failed", project_name)
             return
 
@@ -893,12 +895,13 @@ def _generate_retry_summary_impl(agent_id: str, task_id: str,
     if incomplete_reason:
         reason_line = f"\nUser's reason for stopping: {incomplete_reason}"
 
-    prompt = f"""Summarize this agent conversation for a retry attempt. Be concise (3-5 bullet points max, under 500 chars total).
+    prompt = f"""Summarize this agent conversation for a retry attempt. The next agent starts from scratch and this summary is its ONLY window into the previous attempt — err on the side of detail (5-10 bullet points, up to ~1500 chars).
 
 Focus on:
-1. What approaches the agent tried and their outcomes
-2. What worked vs what didn't
-3. Core unsolved issues remaining
+1. What approaches the agent tried and their outcomes — name the specific files/functions touched
+2. What worked vs what didn't, with the concrete failure evidence (exact error messages, failing test names, wrong behavior observed)
+3. Root causes identified or ruled out, so the next agent doesn't re-investigate dead ends
+4. Core unsolved issues remaining and the most promising next step, if the conversation suggests one
 
 Do NOT include user feedback — that will be provided separately to the next agent.
 
@@ -912,7 +915,7 @@ Task: {task_title}{reason_line}
         _t0 = _time.monotonic()
         result = subprocess.run(
             [CLAUDE_BIN, "-p", "-", "--output-format", "text",
-             "--no-session-persistence"],
+             "--no-session-persistence", "--model", SUMMARY_MODEL],
             input=prompt,
             capture_output=True, text=True, timeout=120,
             cwd="/tmp",
@@ -932,8 +935,10 @@ Task: {task_title}{reason_line}
         _clear_generating_marker(task_id)
         return
 
-    if not summary:
-        logger.warning("Retry summary returned empty output for task %s", task_id)
+    # CC prints the literal string "Execution error" (rc=0) when the inner
+    # API call fails — don't save it as the summary.
+    if not summary or summary == "Execution error":
+        logger.warning("Retry summary returned empty/error output for task %s", task_id)
         _clear_generating_marker(task_id)
         return
 
@@ -1684,9 +1689,7 @@ async def create_project(body: ProjectCreate, request: Request, db: Session = De
 async def rename_project(name: str, body: ProjectRename, request: Request, db: Session = Depends(get_db)):
     """Rename a project — updates all agent/task/session references, registry, and directory."""
 
-    proj = db.get(Project, name)
-    if not proj:
-        raise HTTPException(status_code=404, detail="Project not found")
+    proj = get_project_or_404(db, name)
 
     new_name = body.new_name
     if new_name == name:
@@ -1827,9 +1830,7 @@ async def archive_project(name: str, request: Request, db: Session = Depends(get
     """Archive a project — blocks if active agents exist, unassigns remaining tasks."""
     from websocket import emit_task_update
 
-    proj = db.get(Project, name)
-    if not proj:
-        raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
+    proj = get_project_or_404(db, name)
     if proj.archived:
         raise HTTPException(status_code=400, detail="Project is already archived")
 
@@ -2519,9 +2520,7 @@ async def rebuild_insights(name: str, db: Session = Depends(get_db)):
 @router.patch("/api/projects/{name}/settings")
 async def update_project_settings(name: str, request: Request, db: Session = Depends(get_db)):
     """Update project toggle settings (auto_progress_summary, etc.)."""
-    proj = db.get(Project, name)
-    if not proj:
-        raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
+    proj = get_project_or_404(db, name)
 
     body = await request.json()
     if "auto_progress_summary" in body:

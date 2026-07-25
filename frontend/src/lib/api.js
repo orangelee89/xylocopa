@@ -247,6 +247,8 @@ export const deleteBookmark = (project, messageId) =>
   });
 export const filesExistsBatch = (items) =>
   request(`/api/files/exists-batch`, { method: "POST", body: JSON.stringify({ items }) });
+export const mintPreviewToken = (project) =>
+  request("/api/preview/token", { method: "POST", body: JSON.stringify({ project }) });
 export const fetchProjectFile = (project, path) =>
   request(`/api/projects/${e(project)}/file?path=${e(path)}`);
 export const updateProjectFile = (project, path, content) =>
@@ -328,6 +330,11 @@ export const updateAgent = (id, data) =>
   request(`/api/agents/${id}`, { method: "PUT", body: JSON.stringify(data) });
 export const launchTmuxAgent = (data) =>
   request("/api/agents/launch-tmux", { method: "POST", body: JSON.stringify(data) });
+export const divergeMessage = (agentId, messageId, body) =>
+  request(`/api/agents/${agentId}/messages/${messageId}/diverge`, {
+    method: "POST",
+    body: JSON.stringify(body || {}),
+  });
 export const scanAgents = () =>
   request("/api/agents/scan", { method: "POST" });
 export const wakeSyncAll = () =>
