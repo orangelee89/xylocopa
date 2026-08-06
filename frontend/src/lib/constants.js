@@ -51,10 +51,9 @@ export const MODEL_OPTIONS = [
   { value: "claude-haiku-4-5-20251001", label: "Haiku 4.5" },
 ];
 
-// Default model for new tasks — the latest Opus, deliberately NOT
-// MODEL_OPTIONS[0]: Fable 5 leads the picker visually but is opt-in
-// (~2x cost), so new tasks default to Opus 5 unless the user picks Fable.
-export const DEFAULT_MODEL = "claude-opus-5";
+// Default model for new tasks — Fable 5 (local preference: user runs
+// everything on Fable 5; upstream defaults to Opus 5 for cost reasons).
+export const DEFAULT_MODEL = "claude-fable-5";
 
 // Models no longer offered in the picker but still valid on existing
 // agents/tasks — keeps their tags rendering with proper labels.
