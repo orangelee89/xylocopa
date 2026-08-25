@@ -9,6 +9,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-08-21
+
+Theme system release. The light lineup is rebuilt around new palettes, the hardcoded cyan family now rides theme tokens, status colors are tuned per palette, the Monitor charts follow the active theme, and the original saturated stock look (Vivid) becomes the default light palette.
+
+### Added
+
+- **Light palettes: Ash, Silver, Clay.** Ash is a gray-ground/white-card look with near-black ink; Silver is a flat monotone built around a user-sampled #c2c4c7; Clay is warm greige with a cocoa-brown accent. With Nord Light and Solarized Light the light lineup is six palettes; Soft Light, Rosé Pine Dawn and Latte were dropped in the consolidation. (f363017d, aab960b2, ae24f870, 24a5f439, d8bc1177)
+- **Per-theme accent and status tokens.** A global sweep replaced hardcoded cyan classes with `--color-accent` (tags, markdown links, inline code, status maps, nav chrome, chat surface, glows), and `--color-ok`/`--color-danger` let each palette carry its own green/red: Solarized uses its cyan for ok (the olive read as mustard next to the blue accent), Clay warm moss + brick, Silver grayed spruce + oxide red, Soft Dark its One-Dark terminal table. Values contrast-checked ≥3:1 against page and surface. (c8186e2e, 6390df14, 00cd48b7, d31cda1b, 8296587d, 4e73e7f9, 03a6fbf4)
+- **Theme-aware Monitor charts.** Storage-donut segments read the same tokens as their legend dots (the ring previously hardcoded bright Tailwind hexes — on Clay it drew cyan next to a cocoa legend dot), categorical hues are muted per palette via `--chart-mute`, and the usage bars' warning states ride the attn/danger tokens. (6ee2126e)
+
+### Changed
+
+- **Vivid is the stock light palette; Light retired.** The pre-token stock look (cyan-500 accent and fills, cyan-600 bubble, green-500/red-500 status) now lives directly in `:root`, verified hex-for-hex against the pre-token commit. The retired Light preset's AA-tuned green/red live on in Ash; stored `vivid`/`light` selections keep rendering identically. (91a83f9f, 7eb2661e, 85bccb87)
+- **Docs.** Getting-started rewritten against the current UI (en + zh, unified structure); README restructured into flowing prose. (48cebf52, 2a3965b1, d00bb1c7)
+
+### Fixed
+
+- **Tag chips and links rendered unstyled** — the accent sweep referenced `.text-accent`/`.accent-tint-15` utilities that were never defined, so chips lost their background and text color. (29bcd5a9)
+- **Solarized Dark dim/hint text below 3:1** — lifted to 3.2:1, the one sub-3:1 text tier in the lineup. (05b63b00)
+
+## [0.16.0] - 2026-08-21
+
+Assistant character release (experimental). The UI layer for the attention job engine that shipped in v0.15.1: an orb assistant with an animated face, a speech-bubble chat that turns natural-language requests into attention jobs, and a character-skin system. Off by default — enabled via an Experimental toggle in Monitor > Display.
+
+### Added
+
+- **Assistant character (experimental, off by default).** An orb FAB with an animated emoji-style face (Fluent/Noto-family styling): pointer-tracking pupils, a celebration when a job fires, and rect-based parking that keeps out of the composer and nav. Tapping toggles its speech bubble — the FAB never navigates. The bubble chat creates attention jobs (reminders, state watchers, schedules) through the backend compiler, shows inline job proposals with previews, and manages existing jobs. Skins: preset faces plus Opus-generated custom characters (new chargen endpoint). (e6cb58bf)
+- **Kill switch.** With the toggle off, the corner button is the classic unread FAB — cyan count badge, tap opens the oldest unread chat, long-press opens split screen — and the bottom-nav unread badge stays classic red. The toggle swaps the two subtrees live.
+
+## [0.15.2] - 2026-08-21
+
+Unread-badge reliability fix.
+
+### Fixed
+
+- **Unread badges could silently diverge from the agent cards.** The unread FAB and bottom-nav badge read a WebSocket-only map; if the socket died without reconnecting, badges froze at a stale total while the agent cards (5s HTTP polls) kept showing fresh counts. The badge total is now derived from the same list payload the cards render — every agents fetch feeds the shared unread state — with a visibilitychange resync covering the laptop-sleep case on routes with no list mounted. Event-driven only, no new polling. (5be01a32)
+
+## [0.15.1] - 2026-08-21
+
+Backend-only release: the attention job engine, a pluggable (trigger x action) automation layer for the orchestrator. No UI ships in this release — jobs are managed through the REST API (`/api/attention/*`), including a conversational endpoint that compiles natural-language requests into jobs. The assistant frontend built on top of this engine is being polished separately.
+
+### Added
+
+- **Attention job engine.** One `AttentionJob` row = one trigger x one action, both resolved through pluggable registries. Triggers: `at` (one-shot), `every` (interval, rate-floored), `signal` (conditions over named app-state signals, with `became` edge semantics and per-job cooldown so state watchers fire on transitions instead of spamming), `probe` (webhook). Actions: `notify` (web push), `message_agent`, `dispatch_task`, `run_prompt`. Evaluation rides the existing 2s dispatcher tick and delivery reuses the app's existing paths (notify.py, the probe wake path, task_service) — no new scheduling machinery. `daily_at` schedules are local wall-clock with an optional weekdays filter, and previews are backed by the real trigger arithmetic. A `/chat` endpoint compiles natural language into job definitions via `claude -p`; job firings broadcast an `attention_fired` WebSocket event. Ships with a 59-test suite. (0e6d1d24, b57537f7, 3f5f119e, bdc024d6)
+
+## [0.15.0] - 2026-08-21
+
+Theme release. The app gains a theme system: five preset palettes beyond the stock Light/Dark, a custom theme editor, per-palette user-bubble colors following messenger conventions, and a terminal overlay that follows the active theme. Also a set of smaller fixes: UTF-8-pinned telemetry file IO, WebSocket forwarding for port-preview cards, keyboard-focus delegation for sandboxed preview iframes, log rotation for the frontend/kb debug logs, and an mcp<2 dependency pin.
+
+### Added
+
+- **Theme palettes.** Soft Dark, Solarized Light, Solarized Dark, Nord, and Everforest join the stock Light/Dark. Each palette is a `theme-<id>` token-override class layered over its light/dark base, so every existing `dark:` Tailwind variant keeps working; glass surfaces, e-ink mode, and reduced-transparency fallbacks retain their existing precedence. The picker lives in Monitor > Display as swatch cards; picking a palette also switches to its base, and the sun/moon header button flips between the palettes chosen for light and dark. The `index.html` init script restores the palette class pre-paint. (2d67946b, 0a25910d, 113c8863)
+- **Custom theme editor.** Six core colors (background, card, heading text, body text, border, user bubble) plus a light/dark base; the remaining ~20 tokens derive automatically, compile to CSS, and inject ahead of the bundled stylesheet. The editor mirrors whichever palette is selected — with a preset active it shows that preset's colors, and the first edit forks them into the Custom palette. (b065453a, 0f253635)
+- **Per-palette user chat bubble.** Bubble colors are tokenized (`--color-bubble/-ink/-dim`) and follow messenger conventions: light themes keep a saturated blue bubble with white ink; dark themes use a deep desaturated hue with off-white ink pulled toward each theme's body color. Source chips in the shared timestamp row now branch on message side, fixing agent-side chip readability in light mode. (7b486d20, 2c9b4088, d71cefdb, 3a336b0e, 2c1afc04)
+- **Themed terminal.** The attached-terminal overlay resolves its xterm.js theme from the active palette — canonical ANSI-16 tables for Solarized, Nord, and Everforest, GitHub Light/Dark for the stock palettes, derived colors for custom themes — and hot-swaps it if the theme changes while open. The overlay chrome (header, reconnect banner, mobile key bar) uses theme tokens instead of hardcoded dark colors. (f7590bb6)
+
+### Fixed
+
+- **Telemetry file IO pinned to UTF-8.** CJK-locale Windows read `package.json`/`config.yaml` with the locale codec, reporting version "unknown" and silently ignoring the config opt-out. (de2c548e)
+- **Port-preview WebSockets.** The frontend dev/preview proxy forwards `/api` with `ws: true`, so port-preview cards' WebSockets connect. (fc9983ee)
+- **Sandboxed preview iframes** get keyboard focus delegated, so typing works without tapping inside first. (77b3bba6)
+- **Debug log rotation.** `frontend-debug` and `kb-debug` logs size-rotate (20 MB x 3) and are covered by the truncate endpoint; the frontend debug logger no longer propagates to the root logger. (0548246c, 49f4a86f)
+- **mcp pinned below 2.0** — SDK 2.0 removed `mcp.server.fastmcp`, breaking MCP server startup. (dc192b48)
+
+### Changed
+
+- **Git identity migration.** Managed repos with the legacy "AgentHive" committer identity migrate to "Xylocopa" on startup; `GIT_USER_NAME` env documented. (20f0861a, 367dfd55)
+
+### Fixed
+
+- **Agents still committing as `AgentHive`.** Pre-rebrand orchestrators wrote `user.name=AgentHive` / `user.email=agenthive@localhost` into each managed repo's `.git/config` on merge; the rebrand changed the code but not configs already on disk, so agents (and their worktrees, which share the parent's config) kept authoring commits as AgentHive. Startup now rewrites that exact legacy identity in every DB-known project repo to `Xylocopa <xylocopa@localhost>` (idempotent; user-set identities untouched). Author name is now overridable via `GIT_USER_NAME`, alongside the existing `GIT_USER_EMAIL`.
+
 ## [0.14.0] - 2026-07-24
 
 Conversation branching release. A chat message can now be forked into a new agent that inherits the full conversation — including tool inputs/outputs and file-state context — by truncating and resuming the underlying Claude Code session transcript. Also fixes the localStorage quota exhaustion that silently dropped chat drafts and voice transcripts on long-lived installs.

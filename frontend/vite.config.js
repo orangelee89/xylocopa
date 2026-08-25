@@ -183,7 +183,11 @@ export default defineConfig({
       port: 3000,
     },
     proxy: {
-      '/api': 'http://localhost:1272',
+      // ws:true — port-preview web apps (webapp_present) open WebSockets at
+      // /api/preview/.../ws; the shorthand form only proxied plain HTTP,
+      // leaving those cards stuck on "connecting".
+      // NOTE: local backend runs on 1272 (not upstream's 8080).
+      '/api': { target: 'http://localhost:1272', ws: true },
       '/ws': { target: 'ws://localhost:1272', ws: true },
     },
   },
@@ -195,7 +199,11 @@ export default defineConfig({
     port: 5844,
     cors: false,  // same rationale as `server.cors` above
     proxy: {
-      '/api': 'http://localhost:1272',
+      // ws:true — port-preview web apps (webapp_present) open WebSockets at
+      // /api/preview/.../ws; the shorthand form only proxied plain HTTP,
+      // leaving those cards stuck on "connecting".
+      // NOTE: local backend runs on 1272 (not upstream's 8080).
+      '/api': { target: 'http://localhost:1272', ws: true },
       '/ws': { target: 'ws://localhost:1272', ws: true },
     },
   },

@@ -8,7 +8,7 @@ import { relativeTime, durationDisplay } from "../lib/formatters";
 import { forwardState } from "../lib/nav";
 import PopoverArrow from "./PopoverArrow";
 
-// Project bars/dots in the viewing-time popover use cyan (the app's accent)
+// Project bars/dots in the viewing-time popover use the theme accent token
 // with decreasing opacity by rank, so the top project reads as primary and
 // the tail fades out. Avoids rainbow palettes that clash with the rest of
 // the UI, which never differentiates projects by hue.
@@ -38,8 +38,8 @@ function formatHoursShort(seconds) {
 function QueueItem({ status, label, sub, dim, onClick }) {
   const s = status || "";
   const isIdle = s === "IDLE";
-  const bgClass = isIdle ? "bg-green-500/15 text-green-500"
-    : "bg-cyan-500/15 text-cyan-500";
+  const bgClass = isIdle ? "ok-tint-15 text-ok"
+    : "accent-tint-15 text-accent";
   return (
     <div className="flex items-center gap-2 text-xs cursor-pointer hover:bg-surface-hover rounded px-1 -mx-1 py-0.5" onClick={onClick}>
       <span className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${bgClass}`}>
@@ -122,15 +122,15 @@ function QueuePopover({ onClose, containerRef, navigate }) {
 
         {/* Summary header */}
         <div className="px-4 pt-3.5 pb-3 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-cyan-500/15 flex items-center justify-center">
-            <svg className="w-4.5 h-4.5 text-cyan-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+          <div className="w-9 h-9 rounded-lg accent-tint-15 flex items-center justify-center">
+            <svg className="w-4.5 h-4.5 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
               <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25a2.25 2.25 0 01-2.25-2.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z" />
             </svg>
           </div>
           <div className="flex-1 min-w-0">
             <div className="text-heading text-sm font-semibold">Agent Queue</div>
             <div className="text-dim text-xs mt-0.5 flex items-center gap-2">
-              {totalRunning > 0 && <span className="text-cyan-500">{totalRunning} running</span>}
+              {totalRunning > 0 && <span className="text-accent">{totalRunning} running</span>}
               {totalRunning > 0 && pending.length > 0 && <span>·</span>}
               {pending.length > 0 && <span className="text-amber-500">{pending.length} waiting</span>}
               {totalRunning === 0 && pending.length === 0 && <span>idle</span>}
@@ -140,7 +140,7 @@ function QueuePopover({ onClose, containerRef, navigate }) {
             <button
               type="button"
               onClick={() => setShowDone(v => !v)}
-              className="shrink-0 flex items-center gap-1 px-2 py-1 rounded-full bg-green-500/12 text-green-500 hover:bg-green-500/20 transition-colors"
+              className="shrink-0 flex items-center gap-1 px-2 py-1 rounded-full ok-tint-10 text-ok hover:ok-tint-25 transition-colors"
             >
               <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
@@ -184,7 +184,7 @@ function QueuePopover({ onClose, containerRef, navigate }) {
                       <div key={`a${i}`} className={`w-[10px] h-[10px] rounded-sm transition-all ${
                         i >= max
                           ? "bg-amber-500 shadow-[0_0_4px_rgba(245,158,11,0.5)]"
-                          : "bg-cyan-500 shadow-[0_0_4px_rgba(6,182,212,0.4)]"
+                          : "bg-accent shadow-[0_0_4px_rgba(6,182,212,0.4)]"
                       }`} />
                     ))}
                     {/* Idle agents — green */}
@@ -197,7 +197,7 @@ function QueuePopover({ onClose, containerRef, navigate }) {
                     ))}
                     {/* Idle agents — dimmer */}
                     {Array.from({ length: idle }, (_, i) => (
-                      <div key={`i${i}`} className="w-[10px] h-[10px] rounded-sm bg-cyan-500/30 border border-cyan-500/40" />
+                      <div key={`i${i}`} className="w-[10px] h-[10px] rounded-sm accent-tint-20 border accent-edge-40" />
                     ))}
                     {/* Empty slots */}
                     {Array.from({ length: Math.max(0, max - alive) }, (_, i) => (
@@ -246,7 +246,7 @@ function QueuePopover({ onClose, containerRef, navigate }) {
             {todayCompleted.map(t => (
               <div key={t.id} className="flex items-center gap-2 text-xs cursor-pointer hover:bg-surface-hover rounded px-1 -mx-1 py-0.5"
                 onClick={() => { onClose(); navigate(`/tasks/${t.id}`); }}>
-                <span className="w-4 h-4 rounded-full bg-green-500/15 text-green-500 flex items-center justify-center shrink-0">
+                <span className="w-4 h-4 rounded-full ok-tint-15 text-ok flex items-center justify-center shrink-0">
                   <svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3}>
                     <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
                   </svg>
@@ -489,7 +489,7 @@ function ModeToggle({ mode, onModeChange }) {
       onClick={() => onModeChange(key)}
       className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider transition-colors ${
         mode === key
-          ? "bg-cyan-500/15 text-cyan-500"
+          ? "accent-tint-15 text-accent"
           : "bg-transparent text-dim hover:bg-input"
       }`}
     >
@@ -706,12 +706,12 @@ export default function PageHeader({ title, theme, onToggleTheme, actions, selec
     chipTitle = "Checking system health...";
   } else if (!isHealthy) {
     chipCls = "bg-red-500/15 text-red-400";
-    dotColor = "bg-red-500";
+    dotColor = "bg-danger";
     chipLabel = "Error";
     chipTitle = "System issue detected";
   } else if (memHigh) {
     chipCls = "bg-red-500/15 text-red-400";
-    dotColor = "bg-red-500";
+    dotColor = "bg-danger";
     chipLabel = `Mem ${memLabel}`;
     chipTitle = `High memory: orchestrator using ${memLabel} (steady state ~200 MB). Likely leak — check logs.`;
   } else if (memWarn) {
@@ -720,8 +720,8 @@ export default function PageHeader({ title, theme, onToggleTheme, actions, selec
     chipLabel = `Mem ${memLabel}`;
     chipTitle = `Elevated memory: orchestrator using ${memLabel} (steady state ~200 MB).`;
   } else {
-    chipCls = "bg-green-500/15 text-green-500";
-    dotColor = "bg-green-500";
+    chipCls = "ok-tint-15 text-ok";
+    dotColor = "bg-ok";
     chipLabel = "OK";
     chipTitle = "System healthy";
   }
@@ -773,7 +773,7 @@ export default function PageHeader({ title, theme, onToggleTheme, actions, selec
                 type="button"
                 onClick={() => setShowTimePopover(v => !v)}
                 title={badgeTitle}
-                className="shrink-0 inline-flex items-center gap-1 px-2 h-7 rounded-full bg-cyan-500/15 text-cyan-500 hover:bg-cyan-500/25 transition-colors"
+                className="shrink-0 inline-flex items-center gap-1 px-2 h-7 rounded-full accent-tint-15 text-accent hover:accent-tint-25 transition-colors"
               >
                 <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2}>
                   <circle cx="12" cy="12" r="9" />

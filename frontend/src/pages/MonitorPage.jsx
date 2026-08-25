@@ -8,12 +8,14 @@ import {
 } from "../lib/api";
 import { useMonitor } from "../contexts/MonitorContext";
 import { getEinkMode, setEinkMode } from "../lib/einkMode";
+import { getOrbEnabled, setOrbEnabled } from "../lib/orbMode";
+import ThemeSettings from "../components/ThemeSettings";
 
 const HEALTH_COLORS = {
-  ok: "bg-green-500",
-  error: "bg-red-500",
-  degraded: "bg-yellow-500",
-  unavailable: "bg-red-500",
+  ok: "bg-ok",
+  error: "bg-danger",
+  degraded: "bg-attn",
+  unavailable: "bg-danger",
   unknown: "bg-gray-500",
 };
 
@@ -37,7 +39,7 @@ function formatResetTime(isoStr) {
 
 function UsageBar({ label, pct, detail }) {
   const barColor =
-    pct >= 90 ? "bg-red-500" : pct >= 70 ? "bg-amber-500" : "bg-cyan-500";
+    pct >= 90 ? "bg-danger" : pct >= 70 ? "bg-attn" : "bg-accent";
   return (
     <div>
       <div className="flex items-center justify-between mb-1">
@@ -67,20 +69,18 @@ function HealthCard({ label, status }) {
   );
 }
 
+// Legend dots ride the token utilities; SVG segments read the same vars
+// via inline style (presentation attributes can't hold var()). "cyan" is
+// the theme accent so ring and legend agree with the palette; the rest are
+// --chart-* tokens, per-theme muted via --chart-mute in index.css.
 const STORAGE_COLORS = {
-  cyan: { ring: "stroke-cyan-500", dot: "bg-cyan-500", bar: "bg-cyan-500" },
-  violet: { ring: "stroke-violet-500", dot: "bg-violet-500", bar: "bg-violet-500" },
-  amber: { ring: "stroke-amber-500", dot: "bg-amber-500", bar: "bg-amber-500" },
-  emerald: { ring: "stroke-emerald-500", dot: "bg-emerald-500", bar: "bg-emerald-500" },
-  orange: { ring: "stroke-orange-500", dot: "bg-orange-500", bar: "bg-orange-500" },
-  rose: { ring: "stroke-rose-500", dot: "bg-rose-500", bar: "bg-rose-500" },
-  gray: { ring: "stroke-gray-400", dot: "bg-gray-400", bar: "bg-gray-400" },
-};
-
-// Hex values for SVG stroke (Tailwind classes don't work on SVG stroke directly)
-const STORAGE_HEX = {
-  cyan: "#06b6d4", violet: "#8b5cf6", amber: "#f59e0b",
-  emerald: "#10b981", orange: "#f97316", rose: "#f43f5e", gray: "#9ca3af",
+  cyan: { dot: "bg-accent", stroke: "var(--color-accent)" },
+  violet: { dot: "bg-chart-violet", stroke: "var(--chart-violet)" },
+  amber: { dot: "bg-chart-amber", stroke: "var(--chart-amber)" },
+  emerald: { dot: "bg-chart-emerald", stroke: "var(--chart-emerald)" },
+  orange: { dot: "bg-chart-orange", stroke: "var(--chart-orange)" },
+  rose: { dot: "bg-chart-rose", stroke: "var(--chart-rose)" },
+  gray: { dot: "bg-gray-400", stroke: "#9ca3af" },
 };
 
 function formatBytes(bytes) {
@@ -144,7 +144,7 @@ function StorageChart({ data, onRefresh }) {
                 key={seg.name}
                 cx={size / 2} cy={size / 2} r={radius}
                 fill="none" strokeWidth={stroke}
-                stroke={STORAGE_HEX[seg.color] || STORAGE_HEX.gray}
+                style={{ stroke: (STORAGE_COLORS[seg.color] || STORAGE_COLORS.gray).stroke }}
                 strokeDasharray={`${seg.dash} ${seg.gap}`}
                 strokeDashoffset={-seg.offset}
                 strokeLinecap="butt"
@@ -264,12 +264,19 @@ export default function MonitorPage({ theme, onToggleTheme }) {
   const [telemetry, setTelemetry] = useState(null);
   const [telemetryBusy, setTelemetryBusy] = useState(false);
   const [einkOn, setEinkOn] = useState(() => getEinkMode());
+  const [orbOn, setOrbOn] = useState(() => getOrbEnabled());
 
   const handleEinkToggle = useCallback(() => {
     const next = !einkOn;
     setEinkOn(next);
     setEinkMode(next);
   }, [einkOn]);
+
+  const handleOrbToggle = useCallback(() => {
+    const next = !orbOn;
+    setOrbOn(next);
+    setOrbEnabled(next);
+  }, [orbOn]);
 
   const loadTelemetry = useCallback(async () => {
     try {
@@ -454,7 +461,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
           <h2 className="text-xs font-semibold text-dim uppercase tracking-wider mb-2">System Health</h2>
           {healthError && !health ? (
             <div className="rounded-xl bg-surface shadow-card p-4">
-              <p className="text-sm text-red-400">Failed to reach health endpoint.</p>
+              <p className="text-sm text-danger">Failed to reach health endpoint.</p>
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-3">
@@ -579,7 +586,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
                     <button
                       type="button"
                       onClick={() => handleUpdateConfig({ enabled: !backupInfo.enabled })}
-                      className={`relative w-9 h-5 rounded-full transition-colors ${backupInfo.enabled ? "bg-cyan-500" : "bg-zinc-600"}`}
+                      className={`relative w-9 h-5 rounded-full transition-colors ${backupInfo.enabled ? "bg-accent" : "bg-zinc-600"}`}
                     >
                       <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-transform ${backupInfo.enabled ? "left-[18px]" : "left-0.5"}`} />
                     </button>
@@ -623,7 +630,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
                   type="button"
                   disabled={backupBusy}
                   onClick={handleManualBackup}
-                  className="px-2 py-0.5 rounded text-[11px] font-medium bg-cyan-600/20 text-cyan-400 hover:bg-cyan-600/30 transition-colors disabled:opacity-50"
+                  className="px-2 py-0.5 rounded text-[11px] font-medium accent-tint-20 text-accent hover:accent-tint-25 transition-colors disabled:opacity-50"
                 >
                   {backupBusy ? "..." : "Backup"}
                 </button>
@@ -657,7 +664,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
                     type="button"
                     disabled={backupBusy}
                     onClick={handlePurgeBackups}
-                    className="ml-auto px-2 py-0.5 rounded text-[11px] font-medium bg-red-600/20 text-red-400 hover:bg-red-600/30 transition-colors disabled:opacity-50"
+                    className="ml-auto px-2 py-0.5 rounded text-[11px] font-medium danger-tint-20 text-danger hover:danger-tint-25 transition-colors disabled:opacity-50"
                   >
                     Purge
                   </button>
@@ -699,7 +706,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
                           title="Restore"
                           className="w-6 h-6 flex items-center justify-center rounded hover:bg-input"
                         >
-                          <svg className="w-3.5 h-3.5 text-cyan-400" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                          <svg className="w-3.5 h-3.5 text-accent" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                           </svg>
                         </button>
@@ -709,7 +716,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
                           title="Delete"
                           className="w-6 h-6 flex items-center justify-center rounded hover:bg-input"
                         >
-                          <svg className="w-3.5 h-3.5 text-red-400" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                          <svg className="w-3.5 h-3.5 text-danger" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                           </svg>
                         </button>
@@ -733,6 +740,46 @@ export default function MonitorPage({ theme, onToggleTheme }) {
           </p>
         )}
 
+        {/* Display: theme palettes + custom editor */}
+        <ThemeSettings theme={theme} />
+
+        {/* Display: assistant character (orb) toggle */}
+        <section className="rounded-xl bg-surface shadow-card p-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-heading flex items-center gap-2">
+                Assistant character
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                  Experimental
+                </span>
+              </h3>
+              <p className="text-xs text-dim mt-1 leading-relaxed">
+                The orb assistant with its chat bubble — talk to it to set up
+                attention jobs (reminders, watchers, scheduled tasks). Still
+                being polished. When off, the corner button is the classic
+                unread badge — tap opens the oldest unread chat, long-press
+                opens split screen.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={orbOn ? "true" : "false"}
+              aria-label="Toggle assistant character"
+              onClick={handleOrbToggle}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                orbOn ? "bg-accent" : "bg-elevated"
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                  orbOn ? "translate-x-6" : "translate-x-1"
+                }`}
+              />
+            </button>
+          </div>
+        </section>
+
         {/* Display: e-ink mode toggle */}
         <section className="rounded-xl bg-surface shadow-card p-4">
           <div className="flex items-start justify-between gap-4">
@@ -750,7 +797,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
               aria-label="Toggle e-ink mode"
               onClick={handleEinkToggle}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-                einkOn ? "bg-cyan-500" : "bg-elevated"
+                einkOn ? "bg-accent" : "bg-elevated"
               }`}
             >
               <span
@@ -774,7 +821,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
                   href="https://github.com/jyao97/xylocopa#telemetry"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-cyan-500 hover:underline"
+                  className="text-accent hover:underline"
                 >
                   Details
                 </a>
@@ -793,7 +840,7 @@ export default function MonitorPage({ theme, onToggleTheme }) {
               disabled={!telemetry || telemetry.env_locked || telemetryBusy}
               onClick={handleTelemetryToggle}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                telemetry?.enabled ? "bg-cyan-500" : "bg-elevated"
+                telemetry?.enabled ? "bg-accent" : "bg-elevated"
               }`}
             >
               <span

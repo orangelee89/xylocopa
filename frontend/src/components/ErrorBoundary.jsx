@@ -30,7 +30,7 @@ export default class ErrorBoundary extends Component {
     if (this.state.hasError) {
       return (
         <div className="flex flex-col items-center justify-center h-dvh bg-page gap-4 px-6 text-center">
-          <div className="text-red-400 text-lg font-semibold">Something went wrong</div>
+          <div className="text-danger text-lg font-semibold">Something went wrong</div>
           <p className="text-dim text-sm max-w-md">
             {this.state.error?.message || "An unexpected error occurred."}
           </p>
@@ -44,7 +44,7 @@ export default class ErrorBoundary extends Component {
                 this.setState({ hasError: false, error: null });
               }
             }}
-            className="px-4 py-2 rounded-lg bg-cyan-600 text-white text-sm hover:bg-cyan-500 transition-colors"
+            className="px-4 py-2 rounded-lg bg-accent text-white text-sm hover:bg-accent transition-colors"
           >
             Try Again
           </button>
