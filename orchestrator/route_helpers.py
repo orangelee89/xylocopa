@@ -208,12 +208,18 @@ def create_tmux_claude_session(
     # defense in depth against env name churn.
     env_setup += " && export CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=999999999"
     env_setup += " && export CLAUDE_CODE_RESUME_THRESHOLD_MINUTES=999999"
-    # Enable 1M context window (--model drops [1m] suffix; alias + env var works).
-    # Opus 1M is plan-covered, but Sonnet 1M currently requires usage credits this
-    # account lacks ("API Error: Usage credits required for 1M context") — so pin
-    # Sonnet to standard 200K instead of [1m], otherwise every Sonnet agent fails
-    # to launch. Re-add the [1m] suffix here if/when Sonnet 1M becomes available.
-    env_setup += ' && export ANTHROPIC_DEFAULT_OPUS_MODEL="claude-opus-4-6[1m]"'
+    # NOTE: ANTHROPIC_DEFAULT_OPUS_MODEL used to be pinned to "claude-opus-4-6[1m]"
+    # here to get a 1M context window, on the belief that --model drops the [1m]
+    # suffix so only the alias+env route worked. That pin silently repointed the
+    # "opus" alias at 4.6 for EVERY pane, so agents (and the /model picker) landed
+    # on Opus 4.6 no matter what settings.json or the project default asked for —
+    # confirmed by real spend on claude-opus-4-6[1m] in ~/.claude.json. The premise
+    # is also stale: `claude --model 'claude-fable-5[1m]'` now launches fine, so the
+    # suffix survives --model and the alias detour is unnecessary. Left unset so the
+    # opus alias resolves to the CLI's current default.
+    # Sonnet stays pinned: Sonnet 1M requires usage credits this account lacks
+    # ("API Error: Usage credits required for 1M context"), and without the pin every
+    # Sonnet agent fails to launch. Re-add [1m] here if/when Sonnet 1M is available.
     env_setup += ' && export ANTHROPIC_DEFAULT_SONNET_MODEL="claude-sonnet-5"'
     if agent_id:
         env_setup += f" && export XY_AGENT_ID={agent_id} && export AHIVE_AGENT_ID={agent_id}"
