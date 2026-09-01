@@ -49,6 +49,7 @@ export const AGENT_MODES = [
 ];
 
 export const MODEL_OPTIONS = [
+  { value: "claude-fable-5-1", label: "Fable 5.1" },
   { value: "claude-fable-5", label: "Fable 5" },
   { value: "claude-opus-5", label: "Opus 5" },
   { value: "claude-opus-4-6", label: "Opus 4.6" },
@@ -56,9 +57,9 @@ export const MODEL_OPTIONS = [
   { value: "claude-haiku-4-5-20251001", label: "Haiku 4.5" },
 ];
 
-// Default model for new tasks — Fable 5 (local preference: user runs
-// everything on Fable 5; upstream defaults to Opus 5 for cost reasons).
-export const DEFAULT_MODEL = "claude-fable-5";
+// Default model for new tasks — Fable 5.1 (local preference: user runs
+// everything on Fable; upstream defaults to Opus 5 for cost reasons).
+export const DEFAULT_MODEL = "claude-fable-5-1";
 
 // Models no longer offered in the picker but still valid on existing
 // agents/tasks — keeps their tags rendering with proper labels.

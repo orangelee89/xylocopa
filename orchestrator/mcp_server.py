@@ -515,6 +515,8 @@ def task_create(
                                        go-to for complex agentic coding
         - claude-fable-5              → most capable; flagship for the
                                        hardest tasks (~2x cost of Opus)
+        - claude-fable-5-1            → newest flagship point release;
+                                       same price tier as Fable 5
 
       effort:
         - low      → < 1 hour, well-scoped (~30 lines or contained tweak)
@@ -522,6 +524,9 @@ def task_create(
         - high     → half-day, cross-cutting changes with research
         - xhigh    → full day, requires design + implementation + testing
         - max      → multi-day, needs scope decomposition
+        - ultracode → xhigh + standing multi-agent workflow orchestration
+                     (claude --effort ultracode). Very token-heavy — pick
+                     only when the user explicitly asks for ultracode
 
     Args:
         title: Short task title (required, max 300 chars).
@@ -531,8 +536,8 @@ def task_create(
             want a task in a project other than the one you're in.
         description: Longer task body (optional, markdown supported).
         model: Claude model id (see guidance above). Empty = project default.
-        effort: low | medium | high | xhigh | max (see guidance above).
-            Empty = project default.
+        effort: low | medium | high | xhigh | max | ultracode (see
+            guidance above). Empty = project default.
         priority: 0 (normal) or 1 (high). Default 0.
     """
     # Lazy imports so read-only callers don't pay the cost
@@ -633,9 +638,10 @@ def task_update(
             Empty = leave unchanged.
         model: New Claude model id (claude-haiku-4-5-20251001 |
             claude-sonnet-5 | claude-opus-4-6 | claude-opus-4-7 |
-            claude-opus-4-8 | claude-opus-5 | claude-fable-5).
+            claude-opus-4-8 | claude-opus-5 | claude-fable-5 |
+            claude-fable-5-1).
             Empty = leave unchanged.
-        effort: New effort level (low|medium|high|xhigh|max).
+        effort: New effort level (low|medium|high|xhigh|max|ultracode).
             Empty = leave unchanged.
         priority: New priority (0 normal, 1 high). None = leave unchanged.
     """
