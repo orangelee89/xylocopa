@@ -249,6 +249,17 @@ export const filesExistsBatch = (items) =>
   request(`/api/files/exists-batch`, { method: "POST", body: JSON.stringify({ items }) });
 export const mintPreviewToken = (project) =>
   request("/api/preview/token", { method: "POST", body: JSON.stringify({ project }) });
+// Work log — window is sent as UTC instants derived from the CLIENT's local
+// day boundaries, so "today" tracks the user's clock, not the server's.
+export const fetchWorkLog = (project, { start, end, label, refresh = false }) => {
+  // tz_offset lets the server print each entry's clock time in the viewer's
+  // timezone — message timestamps are stored in UTC.
+  const params = new URLSearchParams({
+    start, end, label, tz_offset: String(new Date().getTimezoneOffset()),
+  });
+  if (refresh) params.set("refresh", "1");
+  return request(`/api/projects/${e(project)}/work-log?${params}`);
+};
 export const fetchProjectFile = (project, path) =>
   request(`/api/projects/${e(project)}/file?path=${e(path)}`);
 export const updateProjectFile = (project, path, content) =>
@@ -355,9 +366,13 @@ export const convertAndAdoptUnlinkedSession = (fileKey, body) =>
   });
 export const dropUnlinkedSession = (fileKey) =>
   request(`/api/unlinked-sessions/${fileKey}/drop`, { method: "POST" });
-export const stopAgent = (id, { generateSummary = false, taskComplete = true, taskDrop = false, incompleteReason = null } = {}) => {
+export const stopAgent = (id, { generateSummary = false, taskComplete = true, taskDrop = false, incompleteReason = null, updateStatusDoc = false, statusDocPath = null } = {}) => {
   const params = new URLSearchParams();
   if (generateSummary) params.set("generate_summary", "true");
+  if (updateStatusDoc) {
+    params.set("update_status_doc", "true");
+    if (statusDocPath) params.set("status_doc_path", statusDocPath);
+  }
   if (!taskComplete) params.set("task_complete", "false");
   if (taskDrop) params.set("task_drop", "true");
   if (incompleteReason) params.set("incomplete_reason", incompleteReason);
@@ -371,6 +386,8 @@ export const resumeAgent = (id, body = null) =>
     method: "POST",
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
+export const fetchAgentInFlight = (agentId) =>
+  request(`/api/agents/${agentId}/in-flight`);
 export const fetchDisplaySent = (agentId, { offset = 0, tailBytes = 0, focusId = null } = {}) => {
   const params = new URLSearchParams();
   if (offset) params.set("offset", String(offset));

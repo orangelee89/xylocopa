@@ -159,6 +159,7 @@ class _AgentBase(BaseModel):
     is_generating: bool = False
     has_pending_suggestions: bool = False
     insight_status: str | None = None
+    status_doc_path: str | None = None
     sort_order: int = 0
     starred: bool = False
     # Persisted context-usage snapshot. Populated by emit_context_usage on
@@ -352,6 +353,7 @@ class ProjectOut(BaseModel):
     archived: bool = False
     auto_progress_summary: bool = False
     ai_insights: bool = False
+    status_doc_path: str | None = None
     emoji: str | None = None
     resume_emoji: str | None = None
     resume_hint: str | None = None

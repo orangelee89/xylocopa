@@ -44,6 +44,7 @@ import ProjectBrowserModal from "../components/ProjectBrowserModal";
 import ClaudeMdDiffModal from "../components/ClaudeMdDiffModal";
 import BookmarksSection from "../components/BookmarksSection";
 import TaskGraphSection from "../components/TaskGraphSection";
+import WorkLogSection from "../components/WorkLogSection";
 import usePageVisible from "../hooks/usePageVisible";
 import { useToast } from "../contexts/ToastContext";
 import { forwardState } from "../lib/nav";
@@ -56,6 +57,7 @@ const AGENT_TABS = [
   { key: "insights", label: "Insights" },
   { key: "stopped", label: "Stopped" },
   { key: "graph", label: "Graph" },
+  { key: "worklog", label: "Work Log" },
 ];
 
 function TaskRing({ total, completed, pct: pctOverride, size = 22 }) {
@@ -1338,8 +1340,8 @@ export default function ProjectDetailPage({ theme, onToggleTheme }) {
         </div>
       )}
 
-      {/* Agent list (hidden on Graph tab) */}
-      {agentTab !== "graph" && (
+      {/* Agent list (hidden on the Graph / Work Log tabs, which own the body) */}
+      {agentTab !== "graph" && agentTab !== "worklog" && (
         <div>
           {(loading || !agentsSeeded) && agents.length === 0 ? (
             // Header was seeded from briefCache; agent list still loading.
@@ -1393,6 +1395,9 @@ export default function ProjectDetailPage({ theme, onToggleTheme }) {
 
       {/* Task graph view */}
       <TaskGraphSection projectName={name} visible={agentTab === "graph"} />
+
+      {/* Work log — chronological check-in across all sessions */}
+      <WorkLogSection projectName={name} visible={agentTab === "worklog"} />
 
       <BookmarksSection
         projectName={name}

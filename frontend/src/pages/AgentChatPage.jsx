@@ -5,6 +5,7 @@ import { useParams, useNavigate, useLocation } from "react-router-dom";
 import {
   fetchAgent,
   fetchDisplaySent,
+  fetchAgentInFlight,
   fetchDisplayPreSent,
   sendMessage,
   stopAgent,
@@ -22,6 +23,7 @@ import {
   escapeAgent,
   uploadFile,
   fetchProjectFile,
+  fetchProjectTree,
   respondPermission,
   fetchAgentSuggestions,
   fetchProcessedSuggestions,
@@ -1180,7 +1182,7 @@ function AgentTextSegment({ text, project }) {
   );
 }
 
-function ChatBubble({ message, project, onCancelMessage, onUpdateMessage, onSendNow, onStartEdit, editingMessageId, agentId, onRefresh, queuePosition, queueTotal, contentOverride, toolEntries, openMenuMsgId, setOpenMenuMsgId, bookmarkedSet, onAfterBookmark }) {
+function ChatBubble({ message, project, onCancelMessage, onUpdateMessage, onSendNow, onStartEdit, editingMessageId, agentId, onRefresh, queuePosition, queueTotal, contentOverride, toolEntries, openMenuMsgId, setOpenMenuMsgId, bookmarkedSet, onAfterBookmark, isLostMessage }) {
   if (message.kind === "tool_activity") {
     return null;
   }
@@ -1220,6 +1222,9 @@ function ChatBubble({ message, project, onCancelMessage, onUpdateMessage, onSend
   const isPreQueued = isUser && !message.scheduled_at && status === "queued";
   const isCancelled = isUser && (status === "cancelled" || status === "CANCELLED");
   const isSent = isUser && (status === "sent" || status === "SENT");
+  // Provably skipped by CC (see lostMessageIds) — render as undelivered
+  // rather than leaving the reassuring grey "Sent" check in place.
+  const isLost = isUser && !!isLostMessage;
   const isExecuted = isUser && status === "executed";
   // Legacy aliases still used throughout the render below.
   const isPending = isPreQueued || isSent;
@@ -1532,6 +1537,15 @@ function ChatBubble({ message, project, onCancelMessage, onUpdateMessage, onSend
               <span className="ml-auto text-green-400" title={`Delivered ${message.delivered_at ? new Date(message.delivered_at).toLocaleTimeString() : ""}`}>
                 <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2.5} viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                </svg>
+              </span>
+            ) : isLost ? (
+              // Must precede the "sent" branch: a lost message IS in status
+              // sent, and the grey check would otherwise claim success.
+              <span className="ml-auto text-red-400 flex items-center gap-1" title="Not delivered — Claude Code never received this (a dialog likely swallowed it). Send it again.">
+                <span className="text-[10px] font-medium">not delivered</span>
+                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2.5} viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </span>
             ) : status === "sent" || isSent ? (
@@ -1897,7 +1911,7 @@ import SkillPickerPanel from "../components/SkillPickerPanel";
 
 // --- Chat Input ---
 
-function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledReason, isBusy, isBtw, tmuxMode, onEscape, escapeUrgent, escapeAvailable = true, escapeDisabled = false, scrollButton, kbOpen = false, editingMessage, onEditSave, onEditCancel }) {
+function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledReason, isBusy, isBtw, tmuxMode, onEscape, escapeUrgent, escapeAvailable = true, escapeDisabled = false, scrollButton, statusLine, kbOpen = false, editingMessage, onEditSave, onEditCancel }) {
   const [text, setText] = useDraft(agentId ? `chat:${agentId}` : null, "");
   // Edit mode: a queued/scheduled message's content is loaded here instead
   // of the bubble (the composer sits above the mobile keyboard, the bubble
@@ -2317,6 +2331,7 @@ function ChatInput({ agentId, project, onSend, onSendLater, disabled, disabledRe
       style={{ bottom: 'var(--kb-h, 0px)' }}
     >
       {scrollButton}
+      {statusLine}
       <div
         ref={inputBarRef}
         className={`glass-bar-nav rounded-[22px] px-3 pt-2 ${kbOpen ? "pb-1" : "pb-2.5"} flex flex-col gap-2 w-full relative pointer-events-auto`}
@@ -2594,6 +2609,32 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
     () => [...sentMessages, ...preSentMessages],
     [sentMessages, preSentMessages],
   );
+  // USER messages sit in "sent" until CC's UserPromptSubmit hook confirms
+  // delivery. When the text is typed into tmux while a TUI modal owns the
+  // input (model picker, permission prompt, /compact), CC swallows it and
+  // that confirmation never arrives — the row keeps its grey "Sent" check
+  // forever while the user waits on a reply that will never come.
+  //
+  // Flag only what's provably lost: a later message having been delivered
+  // means CC moved past this one. Time-based guessing would false-positive
+  // on mid-turn injections, which can legitimately sit unconfirmed for as
+  // long as the current turn runs.
+  const lostMessageIds = useMemo(() => {
+    const lost = new Set();
+    let deliveredLater = false;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role !== "USER") continue;
+      const st = m.status || "";
+      const unconfirmed = (st === "sent" || st === "SENT") && !m.delivered_at;
+      if (unconfirmed) {
+        if (deliveredLater) lost.add(m.id);
+      } else if (m.delivered_at) {
+        deliveredLater = true;
+      }
+    }
+    return lost;
+  }, [messages]);
   // Composer-based edit of a queued/scheduled message: {id, content} while
   // active. The bubble gets a highlight ring and ChatInput swaps into edit
   // mode (the old inline-bubble textarea was covered by the mobile keyboard).
@@ -2618,6 +2659,9 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
   const toastCtx = useToast();
   // Only one chat-bubble action menu open at a time across the whole list.
   const [openMenuMsgId, setOpenMenuMsgId] = useState(null);
+  // Tool calls issued but not yet answered — drives the running-commands
+  // line above the composer. Refreshed by refreshMessages while EXECUTING.
+  const [inFlight, setInFlight] = useState([]);
   // Set of message ids that already have a bookmark on the server. Refreshed
   // when the agent / project is known. Used to seed the initial filled state
   // of the bookmark icons in the action menu and on attachment ActionButtons.
@@ -2712,6 +2756,49 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
     if (!agent?.project || !generateSummaryInitialized.current) return;
     localStorage.setItem(`pref:generateSummary:${agent.project}`, String(generateSummary));
   }, [generateSummary, agent?.project]);
+
+  // Status doc — the toggle is per-project (a habit), the path is per-session
+  // (different sessions in one project can track into different files). The
+  // path seeds from this agent's own last choice, else the project's.
+  const [updateStatusDoc, setUpdateStatusDoc] = useState(false);
+  const [statusDocPath, setStatusDocPath] = useState("");
+  const [mdFiles, setMdFiles] = useState([]);
+  const statusDocInitialized = useRef(false);
+  useEffect(() => {
+    if (!agent?.project || statusDocInitialized.current) return;
+    statusDocInitialized.current = true;
+    const stored = localStorage.getItem(`pref:updateStatusDoc:${agent.project}`);
+    if (stored !== null) setUpdateStatusDoc(stored === "true");
+    // This session's own path wins; otherwise fall back to the last path used
+    // anywhere in this project so a fresh session starts pre-filled.
+    setStatusDocPath(
+      agent.status_doc_path
+      || localStorage.getItem(`pref:statusDocPath:${agent.project}`)
+      || "",
+    );
+    // Offer existing markdown files as suggestions; typing a new path is fine.
+    fetchProjectTree(agent.project, 3)
+      .then((r) => {
+        const out = [];
+        const walk = (nodes) => {
+          for (const n of nodes || []) {
+            if (n.type === "dir") walk(n.children);
+            else if (/\.mdx?$/i.test(n.name)) out.push(n.path);
+          }
+        };
+        walk(r.tree || r.items || []);
+        setMdFiles(out.slice(0, 200));
+      })
+      .catch(() => {});
+  }, [agent?.project, agent?.status_doc_path]);
+  useEffect(() => {
+    if (!agent?.project || !statusDocInitialized.current) return;
+    localStorage.setItem(`pref:updateStatusDoc:${agent.project}`, String(updateStatusDoc));
+  }, [updateStatusDoc, agent?.project]);
+  useEffect(() => {
+    if (!agent?.project || !statusDocInitialized.current || !statusDocPath) return;
+    localStorage.setItem(`pref:statusDocPath:${agent.project}`, statusDocPath);
+  }, [statusDocPath, agent?.project]);
 
   // Feedback attachment helpers
   const addFeedbackFiles = (files) => {
@@ -3116,12 +3203,18 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
         ? { tailBytes: 50000 }
         : { offset: nextOffsetRef.current };
 
-      const [sentData, preSentData] = await Promise.all([
+      const [sentData, preSentData, inFlightData] = await Promise.all([
         skipSent ? Promise.resolve(null) : fetchDisplaySent(id, sentParams),
         fetchDisplayPreSent(id),
+        // Only meaningful while the agent is working; skipping the call
+        // otherwise keeps idle chats from tailing the JSONL every poll.
+        agentData.status === "EXECUTING"
+          ? fetchAgentInFlight(id).catch(() => null)
+          : Promise.resolve({ count: 0, running: [] }),
       ]);
       if (sentData) applySentData(sentData, { initial: isInitial });
       applyPreSentData(preSentData);
+      if (inFlightData) setInFlight(inFlightData.running || []);
     } catch {
       // Transient errors during polling — silently ignore
     }
@@ -4151,6 +4244,8 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
         for (const a of uploaded) feedbackText += `\n[Attached file: ${a.uploadedPath}]`;
       }
       await stopAgent(id, {
+        updateStatusDoc: updateStatusDoc && !!statusDocPath.trim(),
+        statusDocPath: statusDocPath.trim() || null,
         generateSummary: generateSummary && !!agent?.task_id,
         taskComplete: agent?.task_id ? taskOutcome === "complete" : true,
         taskDrop: taskOutcome === "drop",
@@ -4234,6 +4329,23 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
       execTimerRef.current = setTimeout(() => setIsExecuting(false), 1000);
     }
     return () => clearTimeout(execTimerRef.current);
+  }, [isExecutingRaw]);
+
+  // Seconds the agent has been working, for the status line. Anchored on the
+  // EXECUTING edge rather than on inFlight so the clock keeps running through
+  // the gaps between tool calls (thinking / streaming text).
+  const [execElapsed, setExecElapsed] = useState(0);
+  useEffect(() => {
+    if (!isExecutingRaw) {
+      setExecElapsed(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setExecElapsed(0);
+    const t = setInterval(() => {
+      setExecElapsed(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(t);
   }, [isExecutingRaw]);
 
   // Full-page skeleton only when we don't even have brief metadata yet.
@@ -4940,7 +5052,7 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
                     );
                   }
                 }
-                return <div key={msg.id} data-msg-id={msg.id} data-msg-type={msg.role === "USER" ? "user" : msg.role === "SYSTEM" ? "system" : "agent_default"}><ChatBubble message={msg} project={agent.project} onCancelMessage={handleCancelMessage} onUpdateMessage={handleUpdateMessage} onSendNow={handleSendNow} agentId={id} onRefresh={refreshMessages} openMenuMsgId={openMenuMsgId} setOpenMenuMsgId={setOpenMenuMsgId} bookmarkedSet={bookmarkedSet} onAfterBookmark={handleAfterBookmark} /></div>;
+                return <div key={msg.id} data-msg-id={msg.id} data-msg-type={msg.role === "USER" ? "user" : msg.role === "SYSTEM" ? "system" : "agent_default"}><ChatBubble message={msg} project={agent.project} onCancelMessage={handleCancelMessage} onUpdateMessage={handleUpdateMessage} onSendNow={handleSendNow} agentId={id} onRefresh={refreshMessages} openMenuMsgId={openMenuMsgId} setOpenMenuMsgId={setOpenMenuMsgId} bookmarkedSet={bookmarkedSet} onAfterBookmark={handleAfterBookmark} isLostMessage={lostMessageIds.has(msg.id)} /></div>;
               });
             })()}
 
@@ -5045,6 +5157,36 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
         disabledReason={disabledReason}
         isBusy={!hasTmux && isExecuting}
         isBtw={isExecuting && !!agent?.tmux_pane}
+        statusLine={
+          // Always present while the agent works — rides in the composer's own
+          // absolutely positioned stack so it sits directly above the input bar
+          // instead of falling to the bottom of the page behind it.
+          // Gating this on inFlight alone left the line blank during the gaps
+          // between tool calls (thinking / streaming text), which reads as
+          // "nothing is happening" when the agent is very much still going.
+          isExecuting ? (
+            <div className="w-full flex items-center gap-2 px-3 pb-1.5 text-[11px] text-dim pointer-events-none" style={{ maxWidth: "24rem" }}>
+              <span className="inline-block w-1.5 h-1.5 rounded-full bg-cyan-400 motion-safe:animate-pulse shrink-0" />
+              <span className="shrink-0 font-medium">
+                {inFlight.length === 0
+                  ? "Working"
+                  : inFlight.length === 1
+                    ? "1 command running"
+                    : `${inFlight.length} commands running`}
+              </span>
+              {inFlight.length > 0 && (
+                <span className="truncate opacity-70">{inFlight[inFlight.length - 1].summary}</span>
+              )}
+              {execElapsed > 0 && (
+                <span className="ml-auto shrink-0 tabular-nums opacity-60">
+                  {execElapsed < 60
+                    ? `${execElapsed}s`
+                    : `${Math.floor(execElapsed / 60)}m ${execElapsed % 60}s`}
+                </span>
+              )}
+            </div>
+          ) : null
+        }
         tmuxMode={hasTmux}
         onEscape={hasTmuxPane ? async () => {
           try {
@@ -5262,6 +5404,39 @@ export default function AgentChatPage({ theme, onToggleTheme, agentId: propAgent
                 </label>
               </>
             )}
+
+            {/* Status doc — deliberately outside the task_id block above:
+                tracking what a session changed is useful for every agent,
+                not just the ones dispatched from a task. */}
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={updateStatusDoc}
+                  onChange={(e) => setUpdateStatusDoc(e.target.checked)}
+                  className="w-4 h-4 rounded border-divider bg-input text-amber-500 focus:ring-amber-500/50"
+                />
+                <span className="text-sm text-body">Update project status doc</span>
+              </label>
+              {updateStatusDoc && (
+                <div className="pl-6 space-y-1">
+                  <input
+                    type="text"
+                    list="status-doc-suggestions"
+                    value={statusDocPath}
+                    onChange={(e) => setStatusDocPath(e.target.value)}
+                    placeholder="PROJECT-STATUS.md"
+                    className="w-full rounded-lg bg-input px-2 py-1.5 text-sm text-body border border-divider focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  />
+                  <datalist id="status-doc-suggestions">
+                    {mdFiles.map((p) => <option key={p} value={p} />)}
+                  </datalist>
+                  <p className="text-[11px] text-faint">
+                    Path inside the project. Pick an existing file or type a new one — it gets created.
+                  </p>
+                </div>
+              )}
+            </div>
             <div className="flex gap-3">
               <button
                 type="button"

@@ -165,6 +165,12 @@ def _generate_retry_summary_background(*args, **kwargs):
     return _impl(*args, **kwargs)
 
 
+def _run_status_doc_background(*args, **kwargs):
+    """Proxy — deferred import from routers.projects to avoid circular imports."""
+    from routers.projects import _run_status_doc_background as _impl
+    return _impl(*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Hooks config helpers (called from lifespan too)
 # ---------------------------------------------------------------------------
@@ -2109,6 +2115,8 @@ async def get_agent(agent_id: str, request: Request, db: Session = Depends(get_d
 @router.delete("/api/agents/{agent_id}", response_model=AgentOut)
 async def stop_agent(agent_id: str, request: Request,
                      generate_summary: bool = False,
+                     update_status_doc: bool = False,
+                     status_doc_path: str | None = None,
                      task_complete: bool = True,
                      task_drop: bool = False,
                      incomplete_reason: str | None = None,
@@ -2133,6 +2141,21 @@ async def stop_agent(agent_id: str, request: Request,
         _project_path = _p.path if _p else None
         if _should_summarize and not _project_path:
             _should_summarize = False
+
+    # Status doc — independent of task_id (unlike the insight summary above),
+    # since tracking what changed makes sense for any session.
+    _proj = db.get(Project, agent.project)
+    if _project_path is None:
+        _project_path = _proj.path if _proj else None
+    _status_doc_rel = (status_doc_path or "").strip() or agent.status_doc_path \
+        or (_proj.status_doc_path if _proj else None)
+    _should_track = bool(update_status_doc and _status_doc_rel and _project_path)
+    if _should_track:
+        # Remember the choice: on this agent (so re-stopping reuses it) and on
+        # the project (so the next session in it starts pre-filled).
+        agent.status_doc_path = _status_doc_rel
+        if _proj:
+            _proj.status_doc_path = _status_doc_rel
 
     # Kill the tmux pane/session if active
     if agent.tmux_pane:
@@ -2264,6 +2287,15 @@ async def stop_agent(agent_id: str, request: Request,
             agent.id, agent.name, _task_title, agent.project, _project_path,
         )
         logger.info("Spawned background summary for agent %s", agent.id)
+
+    if _should_track:
+        from routers.projects import INSIGHT_EXECUTOR
+        INSIGHT_EXECUTOR.submit(
+            _run_status_doc_background,
+            agent.id, agent.name, agent.project, _project_path, _status_doc_rel,
+        )
+        logger.info("Spawned status-doc update for agent %s → %s",
+                    agent.id[:8], _status_doc_rel)
 
     # Spawn retry summary for incomplete tasks (always, no toggle needed)
     if not task_complete and _retry_task_id and _project_path:
@@ -2949,6 +2981,91 @@ async def update_agent(agent_id: str, request: Request, db: Session = Depends(ge
     # payload reflects the just-committed state.
     asyncio.ensure_future(emit_agent_update(agent.id, agent.status.value, agent.project))
     return agent
+
+
+@router.get("/api/agents/{agent_id}/in-flight")
+async def get_agent_in_flight(agent_id: str, db: Session = Depends(get_db)):
+    """List tool calls this agent has issued but not yet got a result for.
+
+    Powers the "N commands running" line at the bottom of the chat. The
+    parsed message stream can't answer this — jsonl_parser drops
+    tool_result blocks (jsonl_parser.py:550) once they've been matched, so
+    in-flight state is only recoverable from the raw session JSONL.
+
+    Only the tail is scanned: a tool call still awaiting its result is by
+    definition at the end of the transcript, and full reads of multi-MB
+    JSONLs on every chat poll would be wasteful.
+
+    Returns ``{"count": int, "running": [{tool_name, summary, tool_use_id}]}``,
+    oldest call first.
+    """
+    from jsonl_parser import format_tool_summary
+
+    empty = {"count": 0, "running": []}
+
+    agent = get_agent_or_404(db, agent_id)
+    if not agent.session_id:
+        return empty
+    project = db.get(Project, agent.project)
+    if not project:
+        return empty
+
+    from agent_dispatcher import _resolve_session_jsonl
+    jsonl_path = _resolve_session_jsonl(
+        agent.session_id, project.path, agent.worktree,
+    )
+    if not os.path.isfile(jsonl_path):
+        return empty
+
+    TAIL_BYTES = 400_000
+    try:
+        with open(jsonl_path, "r", encoding="utf-8", errors="replace") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - TAIL_BYTES))
+            if size > TAIL_BYTES:
+                f.readline()  # discard the partial first line
+            lines = f.readlines()
+    except OSError:
+        return empty
+
+    # tool_use_id → summary, in issue order. A matching tool_result removes
+    # the entry; whatever is left never came back.
+    pending: dict[str, dict] = {}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        content = (entry.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use":
+                tid = block.get("id", "")
+                if not tid:
+                    continue
+                name = block.get("name", "")
+                summary = format_tool_summary(name, block.get("input", {}) or {})
+                # Strip the "> `" markdown prefix format_tool_summary adds —
+                # this is a status line, not a chat bubble.
+                if summary:
+                    summary = summary.lstrip("> ").replace("`", "")
+                pending[tid] = {
+                    "tool_use_id": tid,
+                    "tool_name": name,
+                    "summary": summary or name,
+                }
+            elif btype == "tool_result":
+                pending.pop(block.get("tool_use_id", ""), None)
+
+    running = list(pending.values())
+    return {"count": len(running), "running": running}
 
 
 @router.get("/api/agents/{agent_id}/display/sent", response_model=SentDisplayResponse)

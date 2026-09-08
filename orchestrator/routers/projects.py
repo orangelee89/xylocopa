@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time as _time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import yaml
 from pydantic import BaseModel
@@ -678,6 +678,121 @@ def _set_insight_status(agent_id: str, status: str | None, project_name: str = "
                               insight_status=status or ""),
             loop,
         )
+
+
+_STATUS_DOC_MAX_EXISTING = 60_000
+
+
+def _safe_status_doc_path(project_path: str, rel_path: str) -> str | None:
+    """Resolve a project-relative status-doc path, refusing to escape the project."""
+    rel_path = (rel_path or "").strip().lstrip("/")
+    if not rel_path:
+        return None
+    full = os.path.realpath(os.path.join(project_path, rel_path))
+    root = os.path.realpath(project_path)
+    if full != root and not full.startswith(root + os.sep):
+        logger.warning("status doc: rejected path outside project: %r", rel_path)
+        return None
+    return full
+
+
+def _run_status_doc_background(agent_id: str, agent_name: str, project_name: str,
+                               project_path: str, rel_path: str):
+    """Fold one agent's session into the project's rolling status document.
+
+    Incremental by construction: the current document is handed to the model
+    together with the new session and it returns the WHOLE updated document,
+    so entries get revised or superseded rather than endlessly appended. That
+    matters because this file is meant to be read by future agents — an
+    append-only log would grow past the point of being useful context.
+    """
+    import subprocess
+    from config import CLAUDE_BIN
+
+    out_path = _safe_status_doc_path(project_path, rel_path)
+    if not out_path:
+        return
+
+    own_db = SessionLocal()
+    try:
+        context = _gather_agent_conversation_context(own_db, agent_id)
+    finally:
+        own_db.close()
+    if not context:
+        logger.info("status doc: no conversation context for agent %s — skipping", agent_id)
+        return
+
+    existing = ""
+    try:
+        with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+            existing = f.read()
+    except OSError:
+        pass
+    truncated = len(existing) > _STATUS_DOC_MAX_EXISTING
+    if truncated:
+        existing = existing[-_STATUS_DOC_MAX_EXISTING:]
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    doc_name = os.path.basename(out_path)
+
+    prompt = f"""You maintain `{doc_name}`, the living status document for the project "{project_name}". Future agents read this file to learn where the project stands before they touch anything.
+
+Reply in the SAME language the document is written in; if it is empty, follow the language of the session below.
+
+You are given the CURRENT document and ONE new work session. Return the COMPLETE updated document.
+
+STRICT RULES:
+1. Output ONLY the document — no preamble, no explanation, no markdown fences around the whole thing.
+2. UPDATE, don't append blindly. If the session changes or finishes something the document already describes, rewrite that part. Remove what is no longer true. The file must describe the CURRENT state, not a diary.
+3. Keep this structure (create it if the document is empty):
+
+   # {project_name} — Project Status
+   _Last updated: {today}_
+
+   ## Current state
+   (what exists and works right now — the picture a new agent needs)
+
+   ## Recent changes
+   (dated bullets, newest first, of what was actually changed — files, config, data, deployments. Keep roughly the last 30; fold older ones into "Current state" and drop them.)
+
+   ## Open / blocked
+   (unfinished work, what it is waiting on, known broken things)
+
+   ## Gotchas
+   (traps a future agent would otherwise fall into)
+
+4. Under "Recent changes" be concrete and verifiable: name files, paths, hosts, settings. This section is the answer to "what did we change".
+5. Do NOT invent anything not supported by the session or the existing document.
+6. Set `_Last updated:` to {today}.
+7. If the session did nothing worth recording, return the current document UNCHANGED.
+
+=== CURRENT DOCUMENT ==={" (older content truncated)" if truncated else ""}
+{existing if existing.strip() else "(empty — create it)"}
+
+=== NEW SESSION: {agent_name} ===
+{context}"""
+
+    try:
+        result = subprocess.run(
+            [CLAUDE_BIN, "-p", "-", "--output-format", "text",
+             "--no-session-persistence", "--model", SUMMARY_MODEL],
+            input=prompt,
+            capture_output=True, text=True, timeout=600,
+            cwd="/tmp",
+        )
+        text_out = (result.stdout or "").strip()
+        if result.returncode != 0 or not text_out:
+            logger.warning("status doc: generation failed for %s: %s",
+                           agent_id[:8], (result.stderr or "")[:200])
+            return
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(text_out.rstrip() + "\n")
+        logger.info("status doc: updated %s from agent %s", out_path, agent_id[:8])
+    except subprocess.TimeoutExpired:
+        logger.warning("status doc: timed out for agent %s", agent_id[:8])
+    except Exception:
+        logger.exception("status doc: unexpected failure for agent %s", agent_id[:8])
 
 
 def _run_agent_summary_background(agent_id: str, agent_name: str,
@@ -2374,6 +2489,208 @@ async def apply_claudemd(name: str, body: ApplyClaudeMdRequest, db: Session = De
 
 
 # ---- PROGRESS.md summary routes ----
+
+# ---- Work log (daily check-in summary) ----------------------------------
+#
+# Separate from the PROGRESS.md summary above: that one distils technical
+# insights in English for future agents to read, this one answers "what did I
+# work on today" for a human. Same plumbing (thread + claude -p), different
+# prompt, and cached per (project, window) instead of per project.
+
+_worklog_jobs: dict[str, dict] = {}
+_worklog_jobs_lock = threading.Lock()
+_WORKLOG_CACHE_TTL = 12 * 3600   # keep a generated log for the rest of the day
+_WORKLOG_RUNNING_TTL = 900       # auto-expire stuck "running" jobs
+
+
+def _worklog_key(project_name: str, start: str, end: str) -> str:
+    return f"{project_name}|{start}|{end}"
+
+
+def _worklog_job_get(key: str) -> dict | None:
+    with _worklog_jobs_lock:
+        entry = _worklog_jobs.get(key)
+        if not entry:
+            return None
+        age = _time.monotonic() - entry["ts"]
+        ttl = _WORKLOG_RUNNING_TTL if entry["status"] == "running" else _WORKLOG_CACHE_TTL
+        if age > ttl:
+            del _worklog_jobs[key]
+            return None
+        return entry
+
+
+def _worklog_job_set(key: str, **kwargs):
+    with _worklog_jobs_lock:
+        _worklog_jobs[key] = {"ts": _time.monotonic(), **kwargs}
+
+
+def _worklog_dir(project_path: str) -> str:
+    return os.path.join(project_path, "workinglog")
+
+
+def _worklog_file(project_path: str, start_dt, end_dt, tz_offset_min: int = 0) -> str:
+    """Path for a window's log. Single days get a plain date name.
+
+    Dates are resolved in the VIEWER's timezone: one local day is a window
+    that straddles two UTC dates for anyone west of UTC, so naming from the
+    UTC bounds would label today's log "2026-08-07_2026-08-08".
+    """
+    shift = timedelta(minutes=tz_offset_min)
+    s = (start_dt - shift).date()
+    # end is exclusive; step back inside the window before taking its date.
+    e = (end_dt - shift - timedelta(seconds=1)).date()
+    stem = s.isoformat() if s == e else f"{s.isoformat()}_{e.isoformat()}"
+    return os.path.join(_worklog_dir(project_path), f"{stem}.md")
+
+
+def _worklog_read_file(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            body = f.read()
+    except OSError:
+        return None
+    # Strip the metadata header we add on write so re-reads render clean.
+    if body.startswith("<!--"):
+        end = body.find("-->")
+        if end != -1:
+            body = body[end + 3:]
+    return body.strip() or None
+
+
+def _worklog_write_file(path: str, log: str, project: str, label: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        stamp = datetime.now(timezone.utc).isoformat()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"<!-- xylocopa work log | project={project} | window={label} | generated={stamp} -->\n\n")
+            f.write(log.rstrip() + "\n")
+    except OSError as e:
+        # Persistence is a convenience — a read-only or missing project dir
+        # shouldn't cost the user the log they just paid to generate.
+        logger.warning("work log: could not write %s: %s", path, e)
+
+
+def _generate_worklog_background(key: str, session_context: str, label: str,
+                                 out_path: str | None = None,
+                                 project_name: str = ""):
+    """Produce a chronological work log via claude -p."""
+    import subprocess
+    from config import CLAUDE_BIN
+
+    prompt = f"""You are writing a personal work log ("打卡记录") for the developer who ran the conversations below, covering {label}.
+
+Reply in the SAME language the conversations are mostly written in (if they are mostly Chinese, write Chinese).
+
+STRICT RULES:
+1. Output ONLY the log — no preamble, no explanation, no markdown fences.
+2. Organise CHRONOLOGICALLY, not by session. Merge work on the same thing into one entry even when it spans several conversations.
+3. Format each entry as:
+   - **HH:MM–HH:MM** — what was worked on, and what came of it (one or two sentences)
+   If the window covers several days, group under `### MM-DD` headings first.
+4. Stay coarse. This is a check-in log, not a technical report: name the thing worked on and the outcome, skip implementation detail, file names, and code.
+5. Merge trivial back-and-forth into its parent entry. Do not log routine noise on its own.
+6. End with a line `**小结**: ` (or `**Summary**: ` in English) giving a one-sentence view of the whole window.
+7. If a thread was left unfinished or is waiting on the user, say so in its entry.
+
+Here are the conversations (each header carries its time range):
+
+{session_context}"""
+
+    try:
+        # cwd=/tmp so project hooks don't load for this subprocess — same
+        # reasoning as _auto_apply_progress_summary.
+        result = subprocess.run(
+            [CLAUDE_BIN, "-p", "-", "--output-format", "text",
+             "--no-session-persistence", "--model", SUMMARY_MODEL],
+            input=prompt,
+            capture_output=True, text=True, timeout=600,
+            cwd="/tmp",
+        )
+        text = (result.stdout or "").strip()
+        if result.returncode != 0 or not text:
+            _worklog_job_set(
+                key, status="error",
+                error=(result.stderr or "").strip()[:300] or "Empty response from summariser",
+            )
+            return
+        if out_path:
+            _worklog_write_file(out_path, text, project_name, label)
+        _worklog_job_set(key, status="complete",
+                         data={"log": text, "path": out_path})
+    except subprocess.TimeoutExpired:
+        _worklog_job_set(key, status="error", error="Summary timed out after 10 minutes")
+    except Exception as e:
+        logger.exception("work log generation failed for %s", key)
+        _worklog_job_set(key, status="error", error=str(e)[:300])
+
+
+@router.get("/api/projects/{name}/work-log")
+async def get_work_log(
+    name: str,
+    start: str = Query(..., description="Window start, ISO 8601 UTC (inclusive)"),
+    end: str = Query(..., description="Window end, ISO 8601 UTC (exclusive)"),
+    label: str = Query("today", description="Human label for the window"),
+    tz_offset: int = Query(0, description="Client getTimezoneOffset(), minutes"),
+    refresh: int = Query(0, description="1 = discard any cached log and regenerate"),
+    db: Session = Depends(get_db),
+):
+    """Chronological work log for a project over an arbitrary window.
+
+    The caller supplies the window as UTC instants derived from ITS OWN local
+    day boundaries, so "today" follows the user's clock rather than the
+    server's. Generation runs in a thread; poll this endpoint until status
+    leaves "running".
+    """
+    get_project_or_404(db, name)
+    project_path = resolve_project_path(name, db)
+
+    try:
+        start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="start/end must be ISO 8601 datetimes")
+    if end_dt <= start_dt:
+        raise HTTPException(status_code=400, detail="end must be after start")
+
+    # tz is part of the key: the same UTC window rendered for a different
+    # timezone yields different clock times in the log.
+    key = _worklog_key(name, start, f"{end}|{tz_offset}")
+    if refresh:
+        with _worklog_jobs_lock:
+            _worklog_jobs.pop(key, None)
+
+    out_path = _worklog_file(project_path, start_dt, end_dt, tz_offset)
+
+    existing = _worklog_job_get(key)
+    if existing:
+        if existing["status"] == "running":
+            return {"status": "running"}
+        if existing["status"] == "error":
+            return {"status": "error", "message": existing.get("error", "Unknown error")}
+        return {"status": "complete", **existing["data"], "cached": True}
+
+    # Disk is the durable cache: the in-memory entry dies with the process (and
+    # after its TTL), but a log the user already paid to generate should still
+    # be there tomorrow.
+    if not refresh:
+        saved = _worklog_read_file(out_path)
+        if saved:
+            return {"status": "complete", "log": saved, "path": out_path, "cached": True}
+
+    from agent_dispatcher import _gather_daily_session_context
+    session_context = _gather_daily_session_context(
+        db, name, start_dt=start_dt, end_dt=end_dt, tz_offset_min=tz_offset,
+    )
+    if not session_context:
+        return {"status": "empty"}
+
+    _worklog_job_set(key, status="running")
+    INSIGHT_EXECUTOR.submit(
+        _generate_worklog_background, key, session_context, label, out_path, name,
+    )
+    return {"status": "running"}
+
 
 @router.post("/api/projects/{name}/summarize-progress")
 async def summarize_progress(name: str, db: Session = Depends(get_db)):
