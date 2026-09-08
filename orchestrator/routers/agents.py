@@ -55,7 +55,11 @@ logger = logging.getLogger("orchestrator")
 _MODEL_TO_ALIAS = {
     "claude-opus-4-8": "claude-opus-4-8",
     "claude-opus-4-7": "claude-opus-4-7",
-    "claude-opus-4-6": "opus",
+    # Was "opus" so ANTHROPIC_DEFAULT_OPUS_MODEL could inject the [1m] variant.
+    # That env pin is gone (see route_helpers.create_tmux_claude_session), so the
+    # alias would now resolve to the CLI's default Opus — i.e. asking for 4.6 would
+    # silently hand back a different model. Pass the concrete id through instead.
+    "claude-opus-4-6": "claude-opus-4-6",
     "claude-sonnet-5": "sonnet",
     "claude-sonnet-4-6": "sonnet",
     "claude-haiku-4-5-20251001": "haiku",

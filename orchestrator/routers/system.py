@@ -502,13 +502,12 @@ async def kb_debug_log(request: Request):
     """Receive keyboard viewport debug samples — writes to logs/kb-debug.log."""
     body = await request.json()
     samples = body.get("samples", [])
-    log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "logs")
-    log_path = os.path.join(log_dir, "kb-debug.log")
-    with open(log_path, "a") as f:
-        for s in samples:
-            f.write(f"t={s.get('t','?')} cH={s.get('cH','?')} iH={s.get('iH','?')} "
-                    f"vvH={s.get('vvH','?')} vvOT={s.get('vvOT','?')} "
-                    f"off={s.get('off','?')} open={s.get('open','?')}\n")
+    _kb = logging.getLogger("kb.debug")
+    for s in samples:
+        _kb.info("t=%s cH=%s iH=%s vvH=%s vvOT=%s off=%s open=%s",
+                 s.get('t', '?'), s.get('cH', '?'), s.get('iH', '?'),
+                 s.get('vvH', '?'), s.get('vvOT', '?'),
+                 s.get('off', '?'), s.get('open', '?'))
     return {"ok": True, "count": len(samples)}
 
 
@@ -551,6 +550,33 @@ async def auth_diag(request: Request):
     return {"ok": True}
 
 
+_gpu_cache: dict = {"ts": 0.0, "val": None}
+_gpu_lock = asyncio.Lock()
+
+
+async def _gpu_stats_cached(ttl: float = 5.0):
+    """GPU stats off the event loop, cached for *ttl* seconds.
+
+    One in-flight probe at a time (lock): concurrent pollers share the same
+    result instead of queueing up N slow nvidia-smi calls.
+    """
+    now = time.time()
+    if now - _gpu_cache["ts"] < ttl:
+        return _gpu_cache["val"]
+    async with _gpu_lock:
+        now = time.time()
+        if now - _gpu_cache["ts"] < ttl:      # filled while we waited
+            return _gpu_cache["val"]
+        try:
+            val = await asyncio.to_thread(_platform.get_gpu_stats)
+        except Exception as e:               # never let stats break the page
+            logger.warning("GPU stats probe failed: %s", e)
+            val = _gpu_cache["val"]
+        _gpu_cache["ts"] = time.time()
+        _gpu_cache["val"] = val
+        return val
+
+
 @router.get("/api/system/stats")
 async def system_stats(request: Request):
     """System resource usage — CPU, memory, disk, and optional GPU."""
@@ -577,8 +603,12 @@ async def system_stats(request: Request):
         logger.warning("Failed to collect disk stats: %s", e)
         stats["disk"] = None
 
-    # GPU
-    stats["gpus"] = _platform.get_gpu_stats()
+    # GPU — nvidia-smi is a blocking shell-out that can take SECONDS while a
+    # GPU is under heavy CUDA load (e.g. compute sharing the display card).
+    # Calling it inline froze the whole event loop, which stalled every other
+    # request — notably the terminal WebSocket, leaving the UI stuck on
+    # "Connecting…" for as long as the load lasted. Off-loop + short TTL cache.
+    stats["gpus"] = await _gpu_stats_cached()
 
     # Xylocopa own process usage (uvicorn + vite)
     try:
@@ -743,6 +773,19 @@ async def system_storage():
         categories.append({"name": "Tmp Output", "size_bytes": tmp_total, "file_count": tmp_count, "color": "gray"})
 
         sz, cnt = _walk_size(UPLOADS_DIR)
+        # Include per-project upload dirs (<project>/.xylocopa/uploads)
+        try:
+            _pdb = SessionLocal()
+            try:
+                for _proj in _pdb.query(Project).filter(Project.archived == False).all():
+                    proj_uploads = os.path.join(_proj.path, ".xylocopa", "uploads")
+                    _psz, _pcnt = _walk_size(proj_uploads)
+                    sz += _psz
+                    cnt += _pcnt
+            finally:
+                _pdb.close()
+        except Exception:
+            pass
         categories.append({"name": "Uploads", "size_bytes": sz, "file_count": cnt, "color": "rose"})
 
         total_bytes = sum(c["size_bytes"] for c in categories)
@@ -815,7 +858,7 @@ async def system_logs_truncate():
         truncatable = [
             "backend-pm2.log", "backend-pm2-error.log",
             "frontend-pm2.log", "frontend-pm2-error.log",
-            "frontend-debug.log",
+            "frontend-debug.log", "kb-debug.log",
         ]
         for name in truncatable:
             fp = os.path.join(LOG_DIR, name)
@@ -842,7 +885,7 @@ async def system_logs_truncate():
         # Remove old rotated PM2 logs (pm2 max_size creates numbered copies)
         for pattern in ["backend-pm2*.log.*", "backend-pm2-error*.log.*",
                         "frontend-pm2*.log.*", "frontend-pm2-error*.log.*",
-                        "frontend-debug*.log.*"]:
+                        "frontend-debug*.log.*", "kb-debug*.log.*"]:
             for fp in globmod.glob(os.path.join(LOG_DIR, pattern)):
                 try:
                     sz = os.path.getsize(fp)
@@ -1130,18 +1173,24 @@ async def token_usage():
     if not access_token:
         raise HTTPException(status_code=400, detail="No OAuth access token found in credentials")
 
-    req = urllib.request.Request(
-        "https://api.anthropic.com/api/oauth/usage",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "User-Agent": f"claude-code/{_claude_cli_version()}",
-            "anthropic-beta": "oauth-2025-04-20",
-        },
-    )
-    try:
+    def _fetch():
+        # Runs in a worker thread: urllib + the first-call `claude --version`
+        # subprocess are both blocking and previously froze the event loop
+        # (all APIs + WebSocket stalled ~2s per Monitor poll).
+        req = urllib.request.Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "User-Agent": f"claude-code/{_claude_cli_version()}",
+                "anthropic-beta": "oauth-2025-04-20",
+            },
+        )
         with urllib.request.urlopen(req, timeout=_API_REQUEST_TIMEOUT) as resp:
-            data = _json.loads(resp.read())
+            return _json.loads(resp.read())
+
+    try:
+        data = await asyncio.to_thread(_fetch)
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:200]
         # On rate-limit, return stale cache if available instead of failing

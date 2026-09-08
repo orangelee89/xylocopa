@@ -333,10 +333,7 @@ async def files_exists_batch(payload: dict, db: Session = Depends(get_db)):
         it = it or {}
         full = None
         if it.get("upload"):
-            safe_name = os.path.basename(it["upload"])
-            cand = os.path.join(UPLOADS_DIR, safe_name)
-            if os.path.isfile(cand):
-                full = cand
+            full = _find_upload(it["upload"], db)
         elif it.get("project") and it.get("path"):
             full = _try_resolve(it["project"], it["path"], db)
         if full and os.path.isfile(full):
@@ -411,13 +408,18 @@ async def serve_thumbnail(project: str, path: str, request: Request, db: Session
 
 
 @router.post("/api/upload")
-async def upload_file(request: Request):
-    """Upload a file (multipart form data). Returns filename, original_name, path, size."""
+async def upload_file(request: Request, db: Session = Depends(get_db)):
+    """Upload a file (multipart form data). Returns filename, original_name, path, size.
+
+    Accepts an optional ``project`` multipart field.  When a known project
+    is given and its directory exists, the file is stored inside
+    ``<project>/.xylocopa/uploads/`` so it travels with the project.
+    Otherwise falls back to the global ``UPLOADS_DIR``.
+    """
     from uuid import uuid4
-    from fastapi import UploadFile, File
 
     form = await request.form()
-    file: UploadFile = form.get("file")
+    file = form.get("file")
     if not file:
         raise HTTPException(status_code=400, detail="No file provided")
 
@@ -428,27 +430,82 @@ async def upload_file(request: Request):
     original_name = re.sub(r'[^\w.\- ]', '_', original_name)
     unique_name = f"{uuid4().hex[:12]}_{original_name}"
 
-    os.makedirs(UPLOADS_DIR, exist_ok=True)
-    dest = os.path.join(UPLOADS_DIR, unique_name)
+    # Resolve destination: per-project or global
+    project_name = form.get("project")
+    storage = "global"
+    resolved_project = None
+
+    if project_name:
+        proj = db.query(Project).filter(Project.name == str(project_name)).first()
+        if proj and os.path.isdir(proj.path):
+            dest_dir = os.path.join(proj.path, ".xylocopa", "uploads")
+            os.makedirs(dest_dir, exist_ok=True)
+            storage = "project"
+            resolved_project = proj.name
+
+            # Best-effort git exclude (non-blocking)
+            proj_path = proj.path
+            async def _exclude():
+                from uploads import ensure_git_exclude
+                await asyncio.to_thread(ensure_git_exclude, proj_path)
+            asyncio.ensure_future(_exclude())
+        else:
+            logger.debug("upload: project %r not found or path gone, using global dir", project_name)
+
+    if storage == "global":
+        dest_dir = UPLOADS_DIR
+        os.makedirs(dest_dir, exist_ok=True)
+
+    dest = os.path.join(dest_dir, unique_name)
 
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, lambda: _write_bytes(dest, content))
+
+    # An attachment in a synced project should reach Dropbox promptly rather
+    # than on the next scheduled check.
+    if storage == "project" and getattr(proj, "dropbox_sync", False):
+        try:
+            from dropbox_sync.engine import request_check, UPLOAD_DEBOUNCE_SECONDS
+            request_check(UPLOAD_DEBOUNCE_SECONDS, project=proj.name)
+        except Exception:
+            logger.debug("dropbox check request failed", exc_info=True)
 
     return {
         "filename": unique_name,
         "original_name": original_name,
         "path": dest,
         "size": len(content),
+        "project": resolved_project,
+        "storage": storage,
     }
 
 
-@router.get("/api/uploads/{filename}")
-async def serve_upload(filename: str, request: Request):
-    """Serve an uploaded file."""
-    import mimetypes
+def _find_upload(filename: str, db) -> str | None:
+    """Locate an upload by its unique filename.
+
+    Looks in the global uploads dir first, then in every project's
+    ``.xylocopa/uploads`` — so links built from just the filename (older
+    bundles, cached pages) keep working for project-stored attachments.
+    """
     safe_name = os.path.basename(filename)
-    full_path = os.path.join(UPLOADS_DIR, safe_name)
-    if not os.path.isfile(full_path):
+    if not safe_name:
+        return None
+    cand = os.path.join(UPLOADS_DIR, safe_name)
+    if os.path.isfile(cand):
+        return cand
+    for proj in db.query(Project).all():
+        cand = os.path.join(proj.path, ".xylocopa", "uploads", safe_name)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+@router.get("/api/uploads/{filename}")
+async def serve_upload(filename: str, request: Request, db: Session = Depends(get_db)):
+    """Serve an uploaded file (global dir or any project's .xylocopa/uploads)."""
+    import mimetypes
+    full_path = _find_upload(filename, db)
+    if not full_path:
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(full_path)[0] or "application/octet-stream"
     return _serve_file_with_range(full_path, media_type, request)

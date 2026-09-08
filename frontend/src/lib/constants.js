@@ -1,42 +1,47 @@
+// Status colors: EXECUTING follows the theme accent token, and the green/red
+// families ride the per-theme ok/danger tokens (branded palettes supply their
+// own native hues — Nord aurora, Solarized, Everforest, GitHub-Dimmed). The
+// rarer fixed hues (orange/violet/blue/…) keep the paired 600/dark:400
+// convention — the bare 400 grades washed out to 1.7-2.8:1 on light bases.
 export const STATUS_COLORS = {
   PENDING: "bg-gray-500",
-  IDLE: "bg-green-500",
-  EXECUTING: "bg-cyan-500",
-  COMPLETED: "bg-green-500",
-  FAILED: "bg-red-500",
+  IDLE: "bg-ok",
+  EXECUTING: "bg-accent",
+  COMPLETED: "bg-ok",
+  FAILED: "bg-danger",
   TIMEOUT: "bg-orange-500",
   CANCELLED: "bg-gray-600",
 };
 
 export const STATUS_TEXT_COLORS = {
   PENDING: "text-dim",
-  IDLE: "text-green-400",
-  EXECUTING: "text-cyan-400",
-  COMPLETED: "text-green-400",
-  FAILED: "text-red-400",
-  TIMEOUT: "text-orange-400",
+  IDLE: "text-ok",
+  EXECUTING: "text-accent",
+  COMPLETED: "text-ok",
+  FAILED: "text-danger",
+  TIMEOUT: "text-orange-600 dark:text-orange-400",
   CANCELLED: "text-faint",
 };
 
 export const AGENT_STATUS_COLORS = {
   STARTING: "bg-gray-500",
-  IDLE: "bg-green-500",
-  EXECUTING: "bg-cyan-500",
-  ERROR: "bg-red-500",
+  IDLE: "bg-ok",
+  EXECUTING: "bg-accent",
+  ERROR: "bg-danger",
   STOPPED: "bg-gray-600",
 };
 
 export const AGENT_STATUS_TEXT_COLORS = {
   STARTING: "text-dim",
-  IDLE: "text-green-400",
-  EXECUTING: "text-cyan-400",
-  ERROR: "text-red-400",
+  IDLE: "text-ok",
+  EXECUTING: "text-accent",
+  ERROR: "text-danger",
   STOPPED: "text-faint",
 };
 
 export const MODE_COLORS = {
-  INTERVIEW: "bg-violet-500/20 text-violet-400 border border-violet-500/40",
-  AUTO: "bg-green-500/20 text-green-400 border border-green-500/40",
+  INTERVIEW: "bg-violet-500/20 text-violet-600 dark:text-violet-400 border border-violet-500/40",
+  AUTO: "ok-tint-20 text-ok border ok-edge-40",
 };
 
 export const AGENT_MODES = [
@@ -44,6 +49,7 @@ export const AGENT_MODES = [
 ];
 
 export const MODEL_OPTIONS = [
+  { value: "claude-fable-5-1", label: "Fable 5.1" },
   { value: "claude-fable-5", label: "Fable 5" },
   { value: "claude-opus-5", label: "Opus 5" },
   { value: "claude-opus-4-6", label: "Opus 4.6" },
@@ -51,9 +57,9 @@ export const MODEL_OPTIONS = [
   { value: "claude-haiku-4-5-20251001", label: "Haiku 4.5" },
 ];
 
-// Default model for new tasks — Fable 5 (local preference: user runs
-// everything on Fable 5; upstream defaults to Opus 5 for cost reasons).
-export const DEFAULT_MODEL = "claude-fable-5";
+// Default model for new tasks — Fable 5.1 (local preference: user runs
+// everything on Fable; upstream defaults to Opus 5 for cost reasons).
+export const DEFAULT_MODEL = "claude-fable-5-1";
 
 // Models no longer offered in the picker but still valid on existing
 // agents/tasks — keeps their tags rendering with proper labels.
@@ -77,24 +83,16 @@ export function modelDisplayName(modelId) {
     .join(" ");
 }
 
-/** Deterministic color palette for project badges. */
-const PROJECT_PALETTE = [
-  "bg-cyan-500/15 text-cyan-600 dark:text-cyan-400",
-  "bg-violet-500/15 text-violet-600 dark:text-violet-400",
-  "bg-amber-500/15 text-amber-600 dark:text-amber-400",
-  "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-  "bg-rose-500/15 text-rose-600 dark:text-rose-400",
-  "bg-sky-500/15 text-sky-600 dark:text-sky-400",
-  "bg-orange-500/15 text-orange-600 dark:text-orange-400",
-  "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400",
-];
-
-export function projectBadgeColor(name) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
-  }
-  return PROJECT_PALETTE[Math.abs(hash) % PROJECT_PALETTE.length];
+/** Project badge classes — the shared accent chip.
+ *
+ * Used to hash the name into a fixed Tailwind palette, which made the same
+ * project change hue between routes (accent chip on the agents list, hashed
+ * violet on task-detail) and picked colors foreign to every non-stock
+ * palette. One project = one look = the theme's accent chip. If per-project
+ * identity colors ever return, they need per-theme mapping, not literals.
+ */
+export function projectBadgeColor() {
+  return "accent-tint-15 text-accent";
 }
 
 export const POLL_INTERVAL = 5000;
@@ -170,30 +168,30 @@ export const TASK_STATUS_COLORS = {
   INBOX: "bg-blue-500",
   PLANNING: "bg-violet-500",
   PENDING: "bg-gray-500",
-  EXECUTING: "bg-cyan-500 animate-pulse",
+  EXECUTING: "bg-accent animate-pulse",
   REVIEW: "bg-amber-500",
   MERGING: "bg-purple-500",
-  CONFLICT: "bg-red-500",
-  COMPLETE: "bg-green-500",
+  CONFLICT: "bg-danger",
+  COMPLETE: "bg-ok",
   REJECTED: "bg-orange-500",
   CANCELLED: "bg-gray-600",
-  FAILED: "bg-red-500",
+  FAILED: "bg-danger",
   TIMEOUT: "bg-orange-500",
 };
 
 export const TASK_STATUS_TEXT_COLORS = {
-  INBOX: "text-blue-400",
-  PLANNING: "text-violet-400",
+  INBOX: "text-blue-600 dark:text-blue-400",
+  PLANNING: "text-violet-600 dark:text-violet-400",
   PENDING: "text-dim",
-  EXECUTING: "text-cyan-400",
-  REVIEW: "text-amber-400",
-  MERGING: "text-purple-400",
-  CONFLICT: "text-red-400",
-  COMPLETE: "text-green-400",
-  REJECTED: "text-orange-400",
+  EXECUTING: "text-accent",
+  REVIEW: "text-amber-600 dark:text-amber-400",
+  MERGING: "text-purple-600 dark:text-purple-400",
+  CONFLICT: "text-danger",
+  COMPLETE: "text-ok",
+  REJECTED: "text-orange-600 dark:text-orange-400",
   CANCELLED: "text-faint",
-  FAILED: "text-red-400",
-  TIMEOUT: "text-orange-400",
+  FAILED: "text-danger",
+  TIMEOUT: "text-orange-600 dark:text-orange-400",
 };
 
 export const TASK_PERSPECTIVE_TABS = [

@@ -43,16 +43,30 @@ DEFAULT_CLAUDE_MODEL = "claude-opus-5"
 CC_MODEL = os.getenv("CC_MODEL", DEFAULT_CLAUDE_MODEL)
 
 # Model for internal claude -p summarization jobs (agent insights, retry
-# summaries, PROGRESS.md summaries, insight dedup). Pinned to the explicit
-# "claude-sonnet-5" id (standard 200K tier, NOT the "[1m]" variant) rather
-# than the bare "sonnet" CLI alias: the alias resolves through the inherited
-# ANTHROPIC_DEFAULT_SONNET_MODEL env var, which once mis-resolved to a
-# 1M-context model and failed insight generation with "Usage credits
-# required for 1M context". Cheaper/faster than CC_MODEL for text-in/text-out.
-SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "claude-sonnet-5")
+# summaries, PROGRESS.md summaries, insight dedup). Opus by explicit user
+# preference (2026-09-01): summary quality over sonnet's small per-job
+# saving. Keep an EXPLICIT model id here — never the bare "sonnet"/"opus"
+# CLI alias: aliases resolve through the inherited ANTHROPIC_DEFAULT_*_MODEL
+# env vars, which once mis-resolved to a 1M-context variant and failed
+# insight generation with "Usage credits required for 1M context".
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "claude-opus-5")
+
+# Attention assistant's interactive turns (bubble chat + compile) — its own
+# knob because the user is watching a spinner here, unlike the background
+# digest jobs (run_prompt action) which stay on SUMMARY_MODEL. Sonnet 5 by
+# MEASUREMENT, not tier intuition: on the real chat prompt (9KB, registry +
+# context) sonnet-5 ran 4.1s/5.2s vs haiku-4.5's 11.0s/23.6s — the newer
+# serving stack beats the smaller model, and haiku pads output with
+# markdown fences. Re-benchmark before "downgrading for speed" again.
+ATTENTION_MODEL = os.getenv("ATTENTION_MODEL", "claude-sonnet-5")
+
+# One-off orb character designs (user-invoked, quality over latency) —
+# a strong model per explicit request; the fable id also works here.
+ATTENTION_CHARGEN_MODEL = os.getenv("ATTENTION_CHARGEN_MODEL", "claude-opus-5")
 
 # Valid model names — keep in sync with frontend MODEL_OPTIONS
 VALID_MODELS = {
+    "claude-fable-5-1",
     "claude-fable-5",
     "claude-opus-5",
     "claude-opus-4-8",
@@ -88,6 +102,18 @@ VOICE_REFINE_MODEL = os.getenv("VOICE_REFINE_MODEL", "gpt-4o-mini")
 BACKUP_ENABLED = os.getenv("BACKUP_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 BACKUP_INTERVAL_HOURS = int(os.getenv("BACKUP_INTERVAL_HOURS", "24"))
 MAX_BACKUPS = int(os.getenv("MAX_BACKUPS", "30"))
+
+# Dropbox sync — token.json (0600), config.json and state.db live here.
+DROPBOX_SYNC_DIR = _resolve(os.getenv("DROPBOX_SYNC_DIR", "data/dropbox"))
+
+# Project-registered Dropbox app (PKCE public client; the key is not a secret).
+# Filled in once the "xylocopa" app exists; empty means "not configured" until then.
+DROPBOX_DEFAULT_APP_KEY = "zw5krsh35r7bxpr"
+DROPBOX_APP_KEY = os.getenv("DROPBOX_APP_KEY", "") or DROPBOX_DEFAULT_APP_KEY
+# Fixed return page registered on the project app. Users who bring their own app can
+# self-host a copy and point this at it, or leave it empty to use direct redirects.
+DROPBOX_RELAY_URL = os.getenv("DROPBOX_RELAY_URL", "https://jyao97.github.io/xylocopa/oauth/dropbox/")
+DROPBOX_USING_DEFAULT_APP = not os.getenv("DROPBOX_APP_KEY", "")
 
 # Auth
 AUTH_TIMEOUT_MINUTES = int(os.getenv("AUTH_TIMEOUT_MINUTES", "30"))

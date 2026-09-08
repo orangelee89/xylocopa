@@ -142,6 +142,22 @@ def init_db():
             conn.execute(text("ALTER TABLE projects ADD COLUMN resume_hint_at DATETIME"))
             conn.commit()
 
+        # Dropbox sync per-project settings
+        columns = _table_columns(conn, "projects")
+        if "dropbox_sync" not in columns:
+            conn.execute(text(
+                "ALTER TABLE projects ADD COLUMN dropbox_sync BOOLEAN NOT NULL DEFAULT 0"
+            ))
+            conn.commit()
+        columns = _table_columns(conn, "projects")
+        if "dropbox_folders" not in columns:
+            conn.execute(text("ALTER TABLE projects ADD COLUMN dropbox_folders TEXT"))
+            conn.commit()
+        columns = _table_columns(conn, "projects")
+        if "dropbox_ignore" not in columns:
+            conn.execute(text("ALTER TABLE projects ADD COLUMN dropbox_ignore TEXT"))
+            conn.commit()
+
         # Add cli_sync column to agents if missing
         columns = _table_columns(conn, "agents")
         if "cli_sync" not in columns:
@@ -384,6 +400,23 @@ def init_db():
         # Add deferred_to column to tasks if missing
         if "deferred_to" not in _table_columns(conn, "tasks"):
             conn.execute(text("ALTER TABLE tasks ADD COLUMN deferred_to DATETIME"))
+            conn.commit()
+
+        # Add min_interval_seconds to attention_jobs if missing. The table
+        # itself is created by create_all; this covers rows written by the
+        # first build, which had no notification cooldown.
+        if _table_columns(conn, "attention_jobs"):
+            if "min_interval_seconds" not in _table_columns(conn, "attention_jobs"):
+                conn.execute(text(
+                    "ALTER TABLE attention_jobs ADD COLUMN min_interval_seconds INTEGER"
+                ))
+                conn.commit()
+            # Backfill existing condition-driven jobs, which are the ones that
+            # could spam. 300s matches DEFAULT_SIGNAL_COOLDOWN_SECONDS.
+            conn.execute(text(
+                "UPDATE attention_jobs SET min_interval_seconds = 300 "
+                "WHERE trigger_type = 'signal' AND min_interval_seconds IS NULL"
+            ))
             conn.commit()
 
         # Add task_id column to agents if missing

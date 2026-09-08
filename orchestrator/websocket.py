@@ -24,6 +24,7 @@ _LOGGED_BROADCAST_TYPES = {
     "progress_suggestions_ready",
     "session_star_changed",
     "project_update",
+    "dropbox_update",
 }
 
 
@@ -262,6 +263,21 @@ async def emit_system_alert(message: str, level: str = "warning"):
         "message": message,
         "level": level,
     })
+
+
+async def emit_attention_fired(title: str, body: str, url: str,
+                               meta: dict | None = None):
+    """An attention job fired — the in-app twin of its push notification.
+
+    The orb FAB subscribes to this and 'speaks' the message in its bubble,
+    so a foreground user gets a light in-app surface instead of (on top of)
+    the OS notification.
+    """
+    payload = {"title": title, "body": body, "url": url}
+    for key in ("job_id", "kind"):
+        if meta and meta.get(key) is not None:
+            payload[key] = meta[key]
+    await ws_manager.broadcast("attention_fired", payload)
 
 
 async def emit_agent_update(agent_id: str, status: str, project: str,
@@ -594,3 +610,9 @@ def _tool_output_summary(tool_name: str, output: str, is_error: bool) -> str:
     if length < 50:
         return output.strip()[:50] or "done"
     return f"done ({length} chars)"
+
+
+async def emit_dropbox_update(kind: str, project: str | None = None, **extra):
+    """Broadcast a Dropbox sync status change."""
+    data = {"kind": kind, "project": project, **extra}
+    await ws_manager.broadcast("dropbox_update", data)

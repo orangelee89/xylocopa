@@ -56,6 +56,10 @@ module.exports = {
         PROJECT_CONFIGS_PATH: path.join(ROOT, 'project-configs'),
         XYLOCOPA_MANAGED: '1',
         AGENTHIVE_MANAGED: '1',  // legacy alias for external consumers
+        // pm2 starts without a login shell, so ~/.local/bin (where the claude
+        // CLI lives) is off PATH — bare-`claude` shell-outs then fail even
+        // though CLAUDE_BIN points at the absolute path.
+        PATH: path.join(require('os').homedir(), '.local', 'bin') + ':' + process.env.PATH,
       },
       autorestart: true,
       max_restarts: 10,
