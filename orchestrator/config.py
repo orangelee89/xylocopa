@@ -103,6 +103,18 @@ BACKUP_ENABLED = os.getenv("BACKUP_ENABLED", "0").strip().lower() in ("1", "true
 BACKUP_INTERVAL_HOURS = int(os.getenv("BACKUP_INTERVAL_HOURS", "24"))
 MAX_BACKUPS = int(os.getenv("MAX_BACKUPS", "30"))
 
+# Dropbox sync — token.json (0600), config.json and state.db live here.
+DROPBOX_SYNC_DIR = _resolve(os.getenv("DROPBOX_SYNC_DIR", "data/dropbox"))
+
+# Project-registered Dropbox app (PKCE public client; the key is not a secret).
+# Filled in once the "xylocopa" app exists; empty means "not configured" until then.
+DROPBOX_DEFAULT_APP_KEY = "zw5krsh35r7bxpr"
+DROPBOX_APP_KEY = os.getenv("DROPBOX_APP_KEY", "") or DROPBOX_DEFAULT_APP_KEY
+# Fixed return page registered on the project app. Users who bring their own app can
+# self-host a copy and point this at it, or leave it empty to use direct redirects.
+DROPBOX_RELAY_URL = os.getenv("DROPBOX_RELAY_URL", "https://jyao97.github.io/xylocopa/oauth/dropbox/")
+DROPBOX_USING_DEFAULT_APP = not os.getenv("DROPBOX_APP_KEY", "")
+
 # Auth
 AUTH_TIMEOUT_MINUTES = int(os.getenv("AUTH_TIMEOUT_MINUTES", "30"))
 
