@@ -14,7 +14,7 @@ import SendLaterPicker from "../SendLaterPicker";
 import WorktreePill from "../WorktreePill";
 import { uploadUrl } from "../../lib/urls";
 
-const MODEL_PICKER = MODEL_OPTIONS.map(m => ({ value: m.value, label: m.label }));
+const MODEL_PICKER = MODEL_OPTIONS.map(m => ({ value: m.value, label: m.version, group: m.family }));
 const EFFORT_PICKER = [
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
@@ -653,6 +653,11 @@ export default memo(function InboxCard({ task, selecting, selected, onToggle, on
                   )}
                 </div>
               </>
+            )}
+
+            {/* Why the queue could not start it */}
+            {task.error_message && (
+              <p className="shrink-0 mt-1.5 text-xs text-red-400/80 leading-relaxed">{task.error_message}</p>
             )}
 
             {/* Bottom area — pinned to bottom */}

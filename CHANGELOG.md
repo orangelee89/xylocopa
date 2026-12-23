@@ -9,6 +9,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-21
+
+Security fixes. In all earlier releases the safety hook's blocks had no effect, and a call ran anyway when its approval request timed out. Both are fixed. Agents no longer inherit the server's keys and tokens. Programs that a project's own files start, such as MCP servers and hooks, now run only after you allow them.
+
+### Upgrade notes
+
+- **Backend and frontend both change.** `./upgrade.sh` or `./run.sh restart` applies them. There is a database migration: it adds a column to `projects`.
+- **The safety hook now blocks calls, also those of agents that are already running.** It takes effect when the files are updated, before the restart. If agents edit files or run `rm -rf` outside their project and temp directories, list those directories in `XY_SAFETY_ALLOW_DIRS` in `.env`. The hook reads it on every call.
+- **Existing projects keep the programs they start now.** Only programs that are added or changed later are asked about.
+- **Claude Code's trust is now set per project.** The upgrade removes the trust in the whole projects folder from `~/.claude.json` and `enableAllProjectMcpServers` from `~/.claude/settings.json`. `claude` started by hand in other folders asks about trust and MCP servers again.
+- **Keys in `.env` could be in the environment of every agent, and from there in session transcripts.** Replace them if others can read those. Agents that are already running keep the old environment until they are resumed or started again.
+
+### Added
+
+- **Permission for programs that a project starts.**
+  - Claude Code runs some programs from a repository when a session starts: MCP servers in `.mcp.json`, hooks and commands in `.claude/settings.json`, plugins in `.claude/skills/`. Nobody sits at an agent's terminal, so Xylocopa accepted Claude Code's questions about them in advance, for all projects. A cloned repository could run programs this way, or switch off Xylocopa's hooks.
+  - Now each start of an agent checks the project first. If it would start programs that you have not allowed, a dialog lists each one with its command and file. **Allow and start** records the permission and starts the agent.
+  - Permission is per program, so one that a later `git pull` adds or changes is asked about. The entries in these files are compared, not the scripts they run.
+  - For a worktree, the commit that `claude --worktree` will check out is checked as well.
+  - A task started from the queue can't ask. It goes back to the inbox, and the inbox, the task page and `task_get` show the reason.
+  - Endpoint: `POST /api/projects/{name}/allow-programs`.
+  - (2d30ef57, 67ef206d)
+- **`XY_SAFETY_ALLOW_DIRS` in `.env`.** Directories besides the project and temp directories in which agents may edit files and run `rm -rf`, comma-separated. `host:/dir` allows deletions there over ssh. The directories themselves and the folders directly in them are still never deleted. (8f87c6d2)
+
+### Changed
+
+- **What the safety hook blocks.**
+  - `rm -rf` is allowed inside the project, in temp directories and in `XY_SAFETY_ALLOW_DIRS`. Before, the rule covered every `rm -rf`. It stays blocked for the project itself, its `.git` and whole worktrees, and when a path starts with a variable whose value the command does not show.
+  - `Write` and `Edit` are also allowed in temp directories, in other worktrees of the same repository, in its `working_logs/`, and for Claude's plan and memory files.
+  - (8f87c6d2)
+
+### Fixed
+
+- **The safety hook's blocks had no effect.** The cause: its reply lacked `hookEventName`, so Claude Code ignored it and ran the call. The hook now exits with code 2 and gives the reason on stderr. (8f87c6d2)
+- **Some spellings got past the hook's checks** (#6): `rm -r -f`, `rm --recursive --force`, `rm -fR`, `git push origin +branch`, and git commands with global options, such as `git -C <dir> push --force`. The hook now parses the command line instead of matching its text. It follows `cd`, variables, `bash -c`, `ssh`, `xargs` and `find -exec`, and no longer matches text that is only stored or printed, such as a commit message. (8f87c6d2)
+- **A call no longer runs when its approval request times out** (after 2 hours by default). The reply had the same defect. (2733f407)
+- **Agents no longer inherit the server's keys and tokens.**
+  - The cause: the tmux server kept the environment of the backend that started it, with the keys from `.env` (OpenAI, Telegram, push notifications), and passed it to every agent.
+  - They are removed from the tmux server at startup, and tmux and the `claude -p` helpers start without them. The variables that Claude Code logs in with stay.
+  - (0739dfaa)
+
+## [0.20.1] - 2026-12-21
+
+Adds Claude Opus 5.6, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5. Opus 5.6 replaces Opus 5.5 as the default for new tasks and new projects. The model picker now shows one row per model family instead of a single wrapping run of chips.
+
+### Upgrade notes
+
+- **Backend and frontend both change.** `./upgrade.sh` or `./run.sh restart` applies them. There is no database migration.
+- **The new models need a Claude Code CLI that knows their ids.** They were tested with CLI 2.1.354.
+- **`CC_MODEL` in an existing `.env` is not changed.** It is the model used when a task or project names none, or names one that is not valid. An install that set `CC_MODEL=claude-opus-5-5` keeps it until the line is edited.
+
+### Added
+
+- **Claude Opus 5.6 (`claude-opus-5-6`)**, the new default.
+  - New tasks start on it (`DEFAULT_MODEL`), as do new projects (`DEFAULT_CLAUDE_MODEL`, `.env.example`, the installer prompt). Opus 5.5 stays selectable.
+  - Pricing: $4/$20 per MTok, cache reads $0.20, cache writes $5 (5 min) and $8 (1 h). 1M context.
+  - (c5e83673)
+- **Claude Sonnet 5.6 (`claude-sonnet-5-6`) and Sonnet 5.5 (`claude-sonnet-5-5`).** Both $2/$10 per MTok, cache reads $0.10, cache writes $2.50 (5 min) and $4 (1 h). 1M context. (c5e83673, 4ab8c1fc)
+- **Claude Haiku 5.5 (`claude-haiku-5-5`).**
+  - $0.10/$0.50 per MTok, cache reads $0.01, cache writes $0.125 (5 min) and $0.20 (1 h). 1M context.
+  - The API bills a request whose prompt is over 100,000 tokens at 5x every rate. Cost estimates only see per-session token sums, so they use the base rates throughout, and lifetime cost for long Haiku 5.5 sessions reads low.
+  - (4ab8c1fc)
+- **All four models:**
+  - They are accepted wherever models are validated, and context tracking uses their 1M window.
+  - Each has an explicit pricing entry. Without one, the fallback that strips the last part of an id would price `claude-opus-5-6` as Opus 5 ($5/$25), the two Sonnets with Sonnet 5's $0.20 cache read, and `claude-haiku-5-5` at the $3/$15 default. The rates match the cost Claude Code 2.1.354 reports for each model.
+  - All four models need no CLI alias: Claude Code runs each one with a 1M window from its plain id. Every effort level is accepted.
+  - The MCP tool docs, installer prompt and getting-started guides list them.
+
+### Changed
+
+- **Model picker: one row per family.**
+  - Fable, Opus, Sonnet and Haiku each get a row, newest version first, with the versions in aligned columns. Before, all models sat in one wrapping run, so where a family broke across lines depended on the screen width.
+  - Tags keep the full name ("Opus 5.6"). The effort, auto, worktree and project pickers are unchanged.
+  - Applies to the new-task sheet and the Inbox and Queue cards.
+  - (10d382b9)
+
+## [0.20.0] - 2026-12-11
+
+Adds a terminal that is not tied to an agent: a button in the Agents page header opens a shell on the host, in a tmux session that persists between visits. The web terminal can now copy (Claude Code's "c to copy", plain-text selection) and paste (a Paste key), and a paste made while it reconnects is held instead of dropped. In the iPhone / iPad home-screen app, downloads open the share sheet; before, they loaded the file into the app's window, which had no way back.
+
+### Upgrade notes
+
+- **Backend and frontend both change.** `./upgrade.sh` or `./run.sh restart` applies them. There is no database migration.
+- **The new terminal is a shell on the host for any signed-in device.** It uses the same login and one-time WebSocket ticket as agent terminals. With password protection off (`DISABLE_AUTH`), anyone who can reach the web UI can open it.
+
+### Added
+
+- **Terminal not tied to an agent.**
+  - A terminal button next to Refresh in the Agents page header opens a shell in the home directory, in the tmux session `xylocopa-shell`, started on the first connect.
+  - Closing the terminal detaches; the session keeps running and the next open continues it. `exit` ends it, and the next open starts a new one. On the host, `tmux attach -t xylocopa-shell` joins the same session.
+  - Endpoint: `/ws/terminal-shell`. The ticket is checked before the shell starts, and the socket is closed when the login session ends, as for `/ws/terminal/{agent_id}`.
+  - The session name has no `xy-` prefix, so agent cleanup and reconcile leave it alone.
+  - (a1e057c6, 61048514)
+- **Copy from the terminal.**
+  - Clipboard writes that programs send with OSC 52 reach the device clipboard: Claude Code's "c to copy" (for example the `/login` URL) and tmux copy mode. Inside tmux, Claude Code sends each copy twice; it is copied once.
+  - Clipboard reads (OSC 52 queries) are never answered.
+  - iOS refuses a clipboard write that no tap started. Such a copy waits in a bar at the top of the terminal, with a Copy button.
+  - **Select text** in the header shows the screen as plain text for long-press selection, which xterm.js lacks on touch screens, with **Copy all**.
+  - (1187d241)
+- **Paste key.**
+  - The touch key bar has a Paste key that reads the clipboard and pastes it into the terminal. iOS shows its own Paste confirmation first.
+  - After each paste, a bar shows how many characters were pasted, never the text, so a paste into hidden input (a password prompt, `read -s`) can be confirmed.
+  - (1187d241, 7d534589)
+
+### Fixed
+
+- **Files in the iPhone / iPad home-screen app open in the share sheet instead of stranding the app.**
+  - The cause: in the home-screen app every download is a top-level navigation (`<a download>`, `Content-Disposition: attachment` and same-origin new tabs alike). It loads the file into the app's only window, which has no back or share button (WebKit bug 290847), so leaving took a force-quit. It came with 7452d5a5, which replaced the Web Share path on iOS with `<a download>`.
+  - There, a download now fetches the file with a progress sheet and opens the system share sheet: Save to Files, open in another app, AirDrop. WebKit allows sharing only for a few seconds after a tap; if the fetch takes longer, a **Share / Open in…** button takes one more tap.
+  - Files over 100 MB, and files the device can't share, are not loaded into memory; **Copy link** lets them be opened in Safari.
+  - Applies to the file viewer, the image lightbox, the asset detail sheet and chat attachment cards, which show a share icon there. A chat PDF card's "Open PDF in new tab" becomes "Open PDF in another app". Browsers, Android and desktop keep plain downloads.
+  - (b97a69ba, 4f51fbfc, 6c52fd2a)
+- **A paste made while the terminal connects or reconnects is no longer dropped.**
+  - The cause: terminal input was sent only on an open socket and dropped otherwise, with no message. That happened right after opening the terminal, right after returning to the app (iOS closes the socket in the background, and the terminal re-attaches first), and when the socket looked open but had died while the app was away.
+  - Pastes, from the Paste key or the system's paste (⌘V, the iOS menu), are held until tmux has redrawn after the attach, then sent. Anything typed after a held paste waits behind it. A held paste is bracketed for the terminal mode at delivery, so a multi-line paste does not run line by line.
+  - Back in the app after at least a second away with the socket still open, pastes wait for the server to answer a ping; with no answer within 2.5 s the terminal re-attaches.
+  - If reconnecting is given up, a bar says that nothing was pasted.
+  - (7d534589)
+- **Expanding a chat PDF card no longer downloads the whole PDF as text.** Nothing displayed it. (4f51fbfc)
+- **Terminal sockets no longer leave a tmux client and its PTY behind when the socket handler is cancelled**, for example at server shutdown. The detach ran in an executor job that the cancellation could drop before it started; it now runs shielded from it. (a5e83f46)
+
 ## [0.19.3] - 2026-11-22
 
 Progress notes that the model writes between tool calls appear in the chat again. Claude Code records them as thinking blocks when it requests thinking display `updates`, and the session parser read only text blocks.

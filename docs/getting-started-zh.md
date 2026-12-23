@@ -64,7 +64,7 @@ Xylocopa 管理的一个运行中的 Claude Code 会话。每个 agent 住在名
 
 标题可以不填，会从描述自动生成。描述就是发给 agent 的 prompt。刚装好时 project 留空，之后再归类。文本框下面有四个参数。
 
-- **Model。** Fable 5.2、Fable 5.1、Fable 5、Opus 5.5、Opus 5、Opus 4.6、Sonnet 5、Haiku 4.5。默认 Opus 5.5，简单任务选便宜的档。
+- **Model。** Fable 5.2、Fable 5.1、Fable 5、Opus 5.6、Opus 5.5、Opus 5、Opus 4.6、Sonnet 5.6、Sonnet 5.5、Sonnet 5、Haiku 5.5、Haiku 4.5。默认 Opus 5.6，简单任务选便宜的档。
 - **Effort。** Low、Medium、High、XHigh、Max。越高思考越多，也越慢越贵。
 - **Worktree。** 打开后 agent 在隔离的 [git worktree](https://git-scm.com/docs/git-worktree) 里干活，不和你或其他 agent 打架。
 - **Auto。** 见 [Auto 模式与安全](#auto-模式与安全)。
@@ -144,7 +144,9 @@ project 建好后，回 inbox 点开刚才那条任务，选上 project，点 **
 
 ## Auto 模式与安全
 
-打开 **Auto** 后，agent 以 `claude --dangerously-skip-permissions` 启动，执行工具调用不再逐个询问。无论 Auto 开关与否，[safety hook](../README.md#safety-guardrails) 都会硬拦破坏性操作，除 README 列出的以外还包括 `git clean -f`、`git checkout -- .`、`git restore .` 和 `TRUNCATE`，而 agent 自己的 worktree 里 `git reset --hard` 是放行的。低风险任务（文档、UI 细节、worktree 里的隔离重构）开 Auto，想逐个审批工具调用就关着。
+打开 **Auto** 后，agent 以 `claude --dangerously-skip-permissions` 启动，执行工具调用不再逐个询问。无论 Auto 开关与否，[safety hook](../README.md#safety-guardrails) 都会硬拦破坏性操作，除 README 列出的以外还包括 `git clean -f`、`git checkout -- .`、`git restore .` 和 `TRUNCATE`，而 agent 自己的 worktree 里 `git reset --hard` 是放行的。agent 可以在项目目录和临时目录里删除（`rm -rf`）和编辑文件，其他要用到的目录写进 `.env` 的 `XY_SAFETY_ALLOW_DIRS`。这个 hook 防的是误操作，不是沙箱，它不读脚本文件和其他语言的代码。低风险任务（文档、UI 细节、worktree 里的隔离重构）开 Auto，想逐个审批工具调用就关着。
+
+仓库还可能自带会自动启动的程序，在 agent 动手之前就运行：`.mcp.json` 里的 MCP 服务器、`.claude/settings.json` 里的 hook 和命令、`.claude/skills/` 里的插件。第一次在这样的项目里启动 agent 时，会弹窗逐条列出，点 **Allow and start** 之后才会运行。以后 `git pull` 新增或改动了其中某一条，下次启动会再问。从队列自动启动的任务没人可问，会退回收件箱并写明原因。Xylocopa 只比对这些文件里的条目，不检查它们调用的脚本内容。
 
 ---
 

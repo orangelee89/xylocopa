@@ -1,8 +1,11 @@
-"""Interactive web terminal — attach to an agent's tmux session over WebSocket.
+"""Interactive web terminal — attach to a tmux session over WebSocket.
 
 ``/ws/terminal/{agent_id}`` bridges a browser xterm.js client to a dedicated
 ``tmux attach-session`` client running in a server-side PTY. Closing the
 socket just detaches that tmux client; the underlying session keeps running.
+
+``/ws/terminal-shell`` does the same for a plain shell that is not tied to an
+agent: the shared ``xylocopa-shell`` session, started on the first connect.
 
 Protocol:
   client -> server (text/JSON):  {"type": "input",  "data": "<keys>"}
@@ -35,6 +38,7 @@ from fastapi import APIRouter
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import ws_auth
+from route_helpers import subprocess_clean_env
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,10 @@ router = APIRouter()
 
 _MAX_COLS = 500
 _MAX_ROWS = 300
+
+# Not "xy-…": that prefix marks agent sessions for cleanup and reconcile
+# (route_helpers.is_managed_tmux_session).
+SHELL_SESSION = "xylocopa-shell"
 
 
 def _resolve_tmux_session(agent) -> str | None:
@@ -66,6 +74,30 @@ def _resolve_tmux_session(agent) -> str | None:
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
     return None
+
+
+def _ensure_shell_session() -> str:
+    """Start the shared shell session unless it is running; return its name.
+
+    The shell starts in $HOME. Like the agent sessions, it gets the tmux
+    server's environment, not the orchestrator's.
+    """
+    def _alive() -> bool:
+        return subprocess.run(
+            ["tmux", "has-session", "-t", f"={SHELL_SESSION}"],
+            capture_output=True, timeout=5,
+        ).returncode == 0
+
+    if _alive():
+        return SHELL_SESSION
+    r = subprocess.run(
+        ["tmux", "new-session", "-d", "-s", SHELL_SESSION, "-c", os.path.expanduser("~")],
+        capture_output=True, text=True, timeout=5, env=subprocess_clean_env(),
+    )
+    # A concurrent connect may have created it first ("duplicate session").
+    if r.returncode != 0 and not _alive():
+        raise OSError(f"tmux new-session failed: {r.stderr.strip()}")
+    return SHELL_SESSION
 
 
 def _spawn_attach_client(session: str) -> tuple[subprocess.Popen, int]:
@@ -99,6 +131,15 @@ def _write_all(fd: int, data: bytes) -> None:
     while data:
         n = os.write(fd, data)
         data = data[n:]
+
+
+def _detach(proc: subprocess.Popen, master: int) -> None:
+    """Detach the tmux client and close its PTY (blocking; executor)."""
+    _reap(proc)
+    try:
+        os.close(master)
+    except OSError:
+        pass
 
 
 def _reap(proc: subprocess.Popen) -> None:
@@ -143,6 +184,33 @@ async def terminal_ws(ws: WebSocket, agent_id: str):
         await ws.close(code=4404)
         return
 
+    await _bridge(ws, ctx, session, f"agent {agent_id[:8]}")
+
+
+@router.websocket("/ws/terminal-shell")
+async def shell_terminal_ws(ws: WebSocket):
+    """A shell not tied to any agent: the shared ``xylocopa-shell`` session.
+
+    It keeps running after the socket closes, like an agent's session.
+    """
+    ctx = await ws_auth.authorize_ws(ws)
+    if ctx is None:
+        return
+    await ws.accept()
+    try:
+        session = await asyncio.to_thread(_ensure_shell_session)
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.error("terminal: shell session start failed: %s", e)
+        await ws.send_text(json.dumps(
+            {"type": "error", "message": "Could not start the shell session"}))
+        await ws.close(code=1011)
+        return
+    await _bridge(ws, ctx, session, "shell")
+
+
+async def _bridge(ws: WebSocket, ctx, session: str, label: str) -> None:
+    """Attach a tmux client to `session` on a PTY and pump it over `ws`
+    (already accepted) until either side ends."""
     try:
         proc, master = _spawn_attach_client(session)
     except OSError as e:
@@ -151,8 +219,8 @@ async def terminal_ws(ws: WebSocket, agent_id: str):
         await ws.close(code=1011)
         return
 
-    logger.info("terminal: attached ws client to %s (agent %s, pid %d)",
-                session, agent_id[:8], proc.pid)
+    logger.info("terminal: attached ws client to %s (%s, pid %d)",
+                session, label, proc.pid)
 
     loop = asyncio.get_running_loop()
     out_q: asyncio.Queue[bytes] = asyncio.Queue()
@@ -231,10 +299,8 @@ async def terminal_ws(ws: WebSocket, agent_id: str):
             loop.remove_reader(master)
         except Exception:
             pass
-        await loop.run_in_executor(None, _reap, proc)
-        try:
-            os.close(master)
-        except OSError:
-            pass
-        logger.info("terminal: detached ws client from %s (agent %s)",
-                    session, agent_id[:8])
+        # Shielded: when the handler itself is cancelled (server shutdown),
+        # cancelling the await would also cancel the queued executor job, and
+        # the tmux client and PTY would never be cleaned up.
+        await asyncio.shield(loop.run_in_executor(None, _detach, proc, master))
+        logger.info("terminal: detached ws client from %s (%s)", session, label)

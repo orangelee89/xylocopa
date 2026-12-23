@@ -64,7 +64,7 @@ Tap the `+` button in the bottom nav to open the **New Task** sheet.
 
 The title is optional and gets derived from the description if you leave it blank. The description is the prompt the agent sees. On a fresh install leave the project blank and triage later. Four knobs sit below the text.
 
-- **Model.** Fable 5.2, Fable 5.1, Fable 5, Opus 5.5, Opus 5, Opus 4.6, Sonnet 5, or Haiku 4.5. Opus 5.5 is the default; pick a cheaper tier for simple tasks.
+- **Model.** Fable 5.2, Fable 5.1, Fable 5, Opus 5.6, Opus 5.5, Opus 5, Opus 4.6, Sonnet 5.6, Sonnet 5.5, Sonnet 5, Haiku 5.5, or Haiku 4.5. Opus 5.6 is the default; pick a cheaper tier for simple tasks.
 - **Effort.** Low, Medium, High, XHigh, or Max. Higher means more thinking, slower and more expensive.
 - **Worktree.** Runs the agent in an isolated [git worktree](https://git-scm.com/docs/git-worktree) so it won't collide with anything else you have open.
 - **Auto.** See [Auto mode and safety](#auto-mode-and-safety).
@@ -144,7 +144,9 @@ There are two granularities. ⭐ **Starred** in the chat header pins the whole s
 
 ## Auto mode and safety
 
-The **Auto** toggle launches the agent with `claude --dangerously-skip-permissions`, so it doesn't pause to ask before each tool call. The deterministic [safety hook](../README.md#safety-guardrails) still blocks destructive commands regardless of Auto mode, including a few beyond the README's list, such as `git clean -f`, `git checkout -- .`, `git restore .`, and `TRUNCATE`, while `git reset --hard` stays allowed inside a worktree the agent owns. Use Auto for low-risk work like documentation, UI tweaks, and isolated refactors in a worktree, and leave it off when you want to approve every tool call.
+The **Auto** toggle launches the agent with `claude --dangerously-skip-permissions`, so it doesn't pause to ask before each tool call. The deterministic [safety hook](../README.md#safety-guardrails) still blocks destructive commands regardless of Auto mode, including a few beyond the README's list, such as `git clean -f`, `git checkout -- .`, `git restore .`, and `TRUNCATE`, while `git reset --hard` stays allowed inside a worktree. An agent may delete (`rm -rf`) and edit inside its project and in temp directories; list any other directory it should work in under `XY_SAFETY_ALLOW_DIRS` in `.env`. The hook catches accidents and is not a sandbox: it doesn't read script files or other languages. Use Auto for low-risk work like documentation, UI tweaks, and isolated refactors in a worktree, and leave it off when you want to approve every tool call.
+
+A repository can also bring programs that start by themselves, before the agent does anything: MCP servers in `.mcp.json`, hooks and commands in `.claude/settings.json`, plugins in `.claude/skills/`. The first time you start an agent in such a project, a dialog lists them, and nothing starts until you tap **Allow and start**. If a later `git pull` adds or changes one, the next start asks about it. A task that starts from the queue has nobody to ask, so it goes back to the inbox with a note. Xylocopa compares the entries in these files, not the scripts they run.
 
 ---
 
