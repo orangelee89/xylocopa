@@ -273,8 +273,9 @@ export default defineConfig({
       // (the backend's login limiter keys on it). Targets are the IPv4
       // literal: uvicorn trusts forwarded headers only from 127.0.0.1, and a
       // "localhost" that resolved to ::1 would silently drop them.
-      '/api': { target: 'http://127.0.0.1:8080', ws: true, bypass: proxyBypass },
-      '/ws': { target: 'ws://127.0.0.1:8080', ws: true, bypass: proxyBypass },
+      // NOTE: local backend runs on 1272 (not upstream's 8080).
+      '/api': { target: 'http://127.0.0.1:1272', ws: true, bypass: proxyBypass },
+      '/ws': { target: 'ws://127.0.0.1:1272', ws: true, bypass: proxyBypass },
     },
   },
   preview: {
@@ -282,7 +283,7 @@ export default defineConfig({
     // Mirrors `server` but without the HMR block.
     https: httpsConfig,
     host: '0.0.0.0',
-    port: 3000,
+    port: 5844,
     cors: false,  // same rationale as `server.cors` above
     proxy: {
       // ws:true — port-preview web apps (webapp_present) open WebSockets at
@@ -295,8 +296,9 @@ export default defineConfig({
       // (the backend's login limiter keys on it). Targets are the IPv4
       // literal: uvicorn trusts forwarded headers only from 127.0.0.1, and a
       // "localhost" that resolved to ::1 would silently drop them.
-      '/api': { target: 'http://127.0.0.1:8080', ws: true, bypass: proxyBypass },
-      '/ws': { target: 'ws://127.0.0.1:8080', ws: true, bypass: proxyBypass },
+      // NOTE: local backend runs on 1272 (not upstream's 8080).
+      '/api': { target: 'http://127.0.0.1:1272', ws: true, bypass: proxyBypass },
+      '/ws': { target: 'ws://127.0.0.1:1272', ws: true, bypass: proxyBypass },
     },
   },
   optimizeDeps: {

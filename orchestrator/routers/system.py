@@ -573,6 +573,33 @@ async def auth_diag(request: Request):
     return {"ok": True}
 
 
+_gpu_cache: dict = {"ts": 0.0, "val": None}
+_gpu_lock = asyncio.Lock()
+
+
+async def _gpu_stats_cached(ttl: float = 5.0):
+    """GPU stats off the event loop, cached for *ttl* seconds.
+
+    One in-flight probe at a time (lock): concurrent pollers share the same
+    result instead of queueing up N slow nvidia-smi calls.
+    """
+    now = time.time()
+    if now - _gpu_cache["ts"] < ttl:
+        return _gpu_cache["val"]
+    async with _gpu_lock:
+        now = time.time()
+        if now - _gpu_cache["ts"] < ttl:      # filled while we waited
+            return _gpu_cache["val"]
+        try:
+            val = await asyncio.to_thread(_platform.get_gpu_stats)
+        except Exception as e:               # never let stats break the page
+            logger.warning("GPU stats probe failed: %s", e)
+            val = _gpu_cache["val"]
+        _gpu_cache["ts"] = time.time()
+        _gpu_cache["val"] = val
+        return val
+
+
 @router.get("/api/system/stats")
 async def system_stats(request: Request):
     """System resource usage — CPU, memory, disk, and optional GPU."""
@@ -599,8 +626,12 @@ async def system_stats(request: Request):
         logger.warning("Failed to collect disk stats: %s", e)
         stats["disk"] = None
 
-    # GPU
-    stats["gpus"] = _platform.get_gpu_stats()
+    # GPU — nvidia-smi is a blocking shell-out that can take SECONDS while a
+    # GPU is under heavy CUDA load (e.g. compute sharing the display card).
+    # Calling it inline froze the whole event loop, which stalled every other
+    # request — notably the terminal WebSocket, leaving the UI stuck on
+    # "Connecting…" for as long as the load lasted. Off-loop + short TTL cache.
+    stats["gpus"] = await _gpu_stats_cached()
 
     # Xylocopa own process usage (uvicorn + vite)
     try:
@@ -1165,18 +1196,24 @@ async def token_usage():
     if not access_token:
         raise HTTPException(status_code=400, detail="No OAuth access token found in credentials")
 
-    req = urllib.request.Request(
-        "https://api.anthropic.com/api/oauth/usage",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "User-Agent": f"claude-code/{_claude_cli_version()}",
-            "anthropic-beta": "oauth-2025-04-20",
-        },
-    )
-    try:
+    def _fetch():
+        # Runs in a worker thread: urllib + the first-call `claude --version`
+        # subprocess are both blocking and previously froze the event loop
+        # (all APIs + WebSocket stalled ~2s per Monitor poll).
+        req = urllib.request.Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "User-Agent": f"claude-code/{_claude_cli_version()}",
+                "anthropic-beta": "oauth-2025-04-20",
+            },
+        )
         with urllib.request.urlopen(req, timeout=_API_REQUEST_TIMEOUT) as resp:
-            data = _json.loads(resp.read())
+            return _json.loads(resp.read())
+
+    try:
+        data = await asyncio.to_thread(_fetch)
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:200]
         # On rate-limit, return stale cache if available instead of failing

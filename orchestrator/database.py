@@ -909,6 +909,17 @@ def init_db():
                 conn.commit()
                 logger.info("migration: dropped probes.notify_user column")
 
+        # Status-doc path: remembered per project (the default offered in the
+        # Stop dialog) and per agent (what that session actually tracks into).
+        if "status_doc_path" not in _table_columns(conn, "projects"):
+            conn.execute(text("ALTER TABLE projects ADD COLUMN status_doc_path VARCHAR(500)"))
+            conn.commit()
+            logger.info("migration: added projects.status_doc_path")
+        if "status_doc_path" not in _table_columns(conn, "agents"):
+            conn.execute(text("ALTER TABLE agents ADD COLUMN status_doc_path VARCHAR(500)"))
+            conn.commit()
+            logger.info("migration: added agents.status_doc_path")
+
         # --- Auto-expire probes when their target agent transitions to
         # STOPPED or ERROR.
         #

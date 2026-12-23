@@ -319,6 +319,20 @@ def _resolve_project_file(project: str, path: str, db) -> str:
                     if found:
                         break
 
+            # Fallback 4: search .claude/worktrees/ under the project
+            if not found:
+                wt_root = os.path.join(base_dir, ".claude", "worktrees")
+                if os.path.isdir(wt_root):
+                    for wt_name in os.listdir(wt_root):
+                        wt_dir = os.path.join(wt_root, wt_name)
+                        if not os.path.isdir(wt_dir):
+                            continue
+                        candidate = os.path.realpath(os.path.join(wt_dir, clean))
+                        if os.path.isfile(candidate):
+                            full_path = candidate
+                            found = True
+                            break
+
             if not found:
                 raise HTTPException(status_code=404, detail="File not found")
 

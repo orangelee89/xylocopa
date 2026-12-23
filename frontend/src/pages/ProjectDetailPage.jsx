@@ -45,6 +45,7 @@ import ProjectBrowserModal from "../components/ProjectBrowserModal";
 import ClaudeMdDiffModal from "../components/ClaudeMdDiffModal";
 import BookmarksSection from "../components/BookmarksSection";
 import TaskGraphSection from "../components/TaskGraphSection";
+import WorkLogSection from "../components/WorkLogSection";
 import AssetsSection from "../components/assets/AssetsSection";
 import usePageVisible from "../hooks/usePageVisible";
 import { useToast } from "../contexts/ToastContext";
@@ -58,6 +59,7 @@ const AGENT_TABS = [
   { key: "insights", label: "Insights" },
   { key: "stopped", label: "Stopped" },
   { key: "graph", label: "Graph" },
+  { key: "worklog", label: "Work Log" },
   { key: "assets", label: "Assets" },
 ];
 
@@ -1346,8 +1348,8 @@ export default function ProjectDetailPage({ theme, onToggleTheme }) {
         </div>
       )}
 
-      {/* Agent list (hidden on Graph / Assets tabs) */}
-      {agentTab !== "graph" && !isAssetsTab && (
+      {/* Agent list (hidden on the Graph / Work Log / Assets tabs, which own the body) */}
+      {agentTab !== "graph" && agentTab !== "worklog" && !isAssetsTab && (
         <div>
           {(loading || !agentsSeeded) && agents.length === 0 ? (
             // Header was seeded from briefCache; agent list still loading.
@@ -1401,6 +1403,9 @@ export default function ProjectDetailPage({ theme, onToggleTheme }) {
 
       {/* Task graph view */}
       <TaskGraphSection projectName={name} visible={agentTab === "graph"} />
+
+      {/* Work log — chronological check-in across all sessions */}
+      <WorkLogSection projectName={name} visible={agentTab === "worklog"} />
 
       {/* Assets view — replaces bookmarks + settings below while active */}
       <AssetsSection projectName={name} visible={isAssetsTab} />

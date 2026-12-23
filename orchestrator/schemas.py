@@ -24,6 +24,7 @@ class TaskCreate(BaseModel):
     effort: Literal["low", "medium", "high", "xhigh", "max", "ultracode"] | None = None
     priority: int = 0
     skip_permissions: bool = True
+    permission_mode: str | None = None
     sync_mode: bool = False
     use_worktree: bool = True
     use_tmux: bool = True
@@ -127,6 +128,7 @@ class AgentCreate(BaseModel):
     resume_session_id: str | None = None  # Resume an existing Claude session
     sync_session: bool = False  # Import history from CLI session and live-sync
     skip_permissions: bool = True  # --dangerously-skip-permissions
+    permission_mode: str | None = None  # auto, off, plan
 
 
 class _AgentBase(BaseModel):
@@ -147,6 +149,7 @@ class _AgentBase(BaseModel):
     unread_count: int = 0
     created_at: datetime
     skip_permissions: bool = True
+    permission_mode: str | None = None
     muted: bool = False
     deferred_to: datetime | None = None
     parent_id: str | None = None
@@ -156,6 +159,7 @@ class _AgentBase(BaseModel):
     is_generating: bool = False
     has_pending_suggestions: bool = False
     insight_status: str | None = None
+    status_doc_path: str | None = None
     sort_order: int = 0
     starred: bool = False
     # Persisted context-usage snapshot. Populated by emit_context_usage on
@@ -324,6 +328,11 @@ class MessageSearchResponse(BaseModel):
 class SendMessage(BaseModel):
     content: str = Field(..., min_length=1)
     scheduled_at: str | None = None  # ISO datetime string for scheduled send
+    btw: bool = False  # Mid-turn injection: bypass queue, send directly to tmux
+
+
+class ForkAgent(BaseModel):
+    prompt: str = Field("", max_length=10000)  # Focus for the fork
 
 
 class UpdateMessage(BaseModel):
@@ -344,6 +353,7 @@ class ProjectOut(BaseModel):
     archived: bool = False
     auto_progress_summary: bool = False
     ai_insights: bool = False
+    status_doc_path: str | None = None
     emoji: str | None = None
     resume_emoji: str | None = None
     resume_hint: str | None = None

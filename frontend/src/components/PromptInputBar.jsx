@@ -15,7 +15,7 @@ export default function PromptInputBar({
 }) {
   const handleKeyDown = (e) => {
     if (onKeyDown) { onKeyDown(e); return; }
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onSubmit(e); }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); onSubmit(e); }
   };
 
   return (

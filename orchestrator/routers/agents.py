@@ -31,7 +31,7 @@ from schemas import (
     AgentBrief, AgentCreate, AgentInsightSuggestionOut, AgentOut,
     DisplayEntry, PreSentDisplayResponse, SentDisplayResponse,
     MessageOut, MessageSearchResponse, MessageSearchResult,
-    SendMessage, UpdateMessage,
+    ForkAgent, SendMessage, UpdateMessage,
 )
 from route_helpers import (
     check_project_capacity, compute_successor_id,
@@ -54,8 +54,16 @@ from websocket import emit_task_update, emit_agent_update
 logger = logging.getLogger("orchestrator")
 
 _MODEL_TO_ALIAS = {
-    "claude-opus-4-6": "opus",
+    "claude-opus-4-8": "claude-opus-4-8",
+    "claude-opus-4-7": "claude-opus-4-7",
+    # Was "opus" so ANTHROPIC_DEFAULT_OPUS_MODEL could inject the [1m] variant.
+    # That env pin is gone (see route_helpers.create_tmux_claude_session), so the
+    # alias would now resolve to the CLI's default Opus — i.e. asking for 4.6 would
+    # silently hand back a different model. Pass the concrete id through instead.
+    "claude-opus-4-6": "claude-opus-4-6",
     "claude-sonnet-5": "sonnet",
+    "claude-sonnet-4-6": "sonnet",
+    "claude-haiku-4-5-20251001": "haiku",
 }
 
 def _model_for_cli(model: str) -> str:
@@ -159,6 +167,12 @@ def _run_agent_summary_background(*args, **kwargs):
 def _generate_retry_summary_background(*args, **kwargs):
     """Proxy — deferred import from routers.projects to avoid circular imports."""
     from routers.projects import _generate_retry_summary_background as _impl
+    return _impl(*args, **kwargs)
+
+
+def _run_status_doc_background(*args, **kwargs):
+    """Proxy — deferred import from routers.projects to avoid circular imports."""
+    from routers.projects import _run_status_doc_background as _impl
     return _impl(*args, **kwargs)
 
 
@@ -347,7 +361,7 @@ def _write_mcp_config(project_path: str):
 
     mcp_json_path = os.path.join(project_path, ".mcp.json")
     desired_entry = {
-        "command": "python3",
+        "command": os.path.join(xylocopa_root, ".venv", "bin", "python"),
         "args": [mcp_server_path],
     }
 
@@ -660,7 +674,10 @@ async def create_agent(body: AgentCreate, request: Request, db: Session = Depend
         # Build claude command (interactive mode — no -p)
         cmd_parts = [CLAUDE_BIN, "--session-id", pre_session_id,
                      "--output-format", "stream-json", "--verbose"]
-        if body.skip_permissions:
+        perm_mode = getattr(body, "permission_mode", None)
+        if perm_mode == "plan":
+            cmd_parts += ["--permission-mode", "plan"]
+        elif body.skip_permissions:
             cmd_parts.append("--dangerously-skip-permissions")
         if agent_model:
             cmd_parts += ["--model", _model_for_cli(agent_model)]
@@ -757,6 +774,7 @@ async def launch_tmux_agent(request: Request, db: Session = Depends(get_db)):
     effort = body.get("effort")
     worktree = body.get("worktree")
     skip_permissions = body.get("skip_permissions", True)
+    permission_mode = body.get("permission_mode")
     task_id = body.get("task_id")
 
     # Reject if too many agents are already queued for launch
@@ -817,7 +835,9 @@ async def launch_tmux_agent(request: Request, db: Session = Depends(get_db)):
     cmd_parts = [CLAUDE_BIN,
                   "--session-id", pre_session_id,
                   "--output-format", "stream-json", "--verbose"]
-    if skip_permissions:
+    if permission_mode == "plan":
+        cmd_parts += ["--permission-mode", "plan"]
+    elif skip_permissions:
         cmd_parts.append("--dangerously-skip-permissions")
     if model:
         cmd_parts += ["--model", _model_for_cli(model)]
@@ -2121,6 +2141,8 @@ async def get_agent(agent_id: str, request: Request, include_subagents: bool = T
 @router.delete("/api/agents/{agent_id}", response_model=AgentOut)
 async def stop_agent(agent_id: str, request: Request,
                      generate_summary: bool = False,
+                     update_status_doc: bool = False,
+                     status_doc_path: str | None = None,
                      task_complete: bool = True,
                      task_drop: bool = False,
                      incomplete_reason: str | None = None,
@@ -2145,6 +2167,21 @@ async def stop_agent(agent_id: str, request: Request,
         _project_path = _p.path if _p else None
         if _should_summarize and not _project_path:
             _should_summarize = False
+
+    # Status doc — independent of task_id (unlike the insight summary above),
+    # since tracking what changed makes sense for any session.
+    _proj = db.get(Project, agent.project)
+    if _project_path is None:
+        _project_path = _proj.path if _proj else None
+    _status_doc_rel = (status_doc_path or "").strip() or agent.status_doc_path \
+        or (_proj.status_doc_path if _proj else None)
+    _should_track = bool(update_status_doc and _status_doc_rel and _project_path)
+    if _should_track:
+        # Remember the choice: on this agent (so re-stopping reuses it) and on
+        # the project (so the next session in it starts pre-filled).
+        agent.status_doc_path = _status_doc_rel
+        if _proj:
+            _proj.status_doc_path = _status_doc_rel
 
     # Kill the tmux pane/session if active
     if agent.tmux_pane:
@@ -2276,6 +2313,15 @@ async def stop_agent(agent_id: str, request: Request,
             agent.id, agent.name, _task_title, agent.project, _project_path,
         )
         logger.info("Spawned background summary for agent %s", agent.id)
+
+    if _should_track:
+        from routers.projects import INSIGHT_EXECUTOR
+        INSIGHT_EXECUTOR.submit(
+            _run_status_doc_background,
+            agent.id, agent.name, agent.project, _project_path, _status_doc_rel,
+        )
+        logger.info("Spawned status-doc update for agent %s → %s",
+                    agent.id[:8], _status_doc_rel)
 
     # Spawn retry summary for incomplete tasks (always, no toggle needed)
     if not task_complete and _retry_task_id and _project_path:
@@ -2648,7 +2694,10 @@ async def resume_agent(agent_id: str, request: Request, db: Session = Depends(ge
 
             cmd_parts = [CLAUDE_BIN,
                           "--output-format", "stream-json", "--verbose"]
-            if agent.skip_permissions:
+            perm_mode = getattr(agent, "permission_mode", None)
+            if perm_mode == "plan":
+                cmd_parts += ["--permission-mode", "plan"]
+            elif agent.skip_permissions:
                 cmd_parts.append("--dangerously-skip-permissions")
             if agent.model:
                 cmd_parts += ["--model", _model_for_cli(agent.model)]
@@ -2781,6 +2830,124 @@ async def resume_agent(agent_id: str, request: Request, db: Session = Depends(ge
     return agent
 
 
+@router.post("/api/agents/{agent_id}/fork")
+async def fork_agent(
+    agent_id: str,
+    body: ForkAgent,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Fork an agent's conversation into a new agent.
+
+    Reads recent context from the parent agent's display file,
+    creates a new task with that context + the user's focus prompt,
+    and dispatches it immediately.
+    """
+    agent = db.get(Agent, agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    project = db.get(Project, agent.project)
+    if not project:
+        raise HTTPException(status_code=400, detail="Project not found")
+
+    # Read recent conversation from display file for context
+    context_lines = []
+    display_path = os.path.join(DISPLAY_DIR, f"{agent_id}.jsonl")
+    if os.path.isfile(display_path):
+        with open(display_path, "r", encoding="utf-8") as f:
+            all_lines = f.readlines()
+        seen_ids = {}
+        for line in all_lines:
+            try:
+                entry = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            eid = entry.get("id")
+            if not eid or not entry.get("seq"):
+                continue
+            if entry.get("_deleted"):
+                seen_ids.pop(eid, None)
+                continue
+            role = entry.get("role", "")
+            if role in ("USER", "AGENT"):
+                seen_ids[eid] = entry
+        recent = list(seen_ids.values())[-10:]
+        for entry in recent:
+            role = "User" if entry.get("role") == "USER" else "Agent"
+            content = (entry.get("content") or "")[:1000]
+            context_lines.append(f"[{role}]: {content}")
+
+    context_block = "\n".join(context_lines) if context_lines else "(no recent messages)"
+
+    fork_prompt = f"""This is a fork from agent {agent_id} (session {agent.session_id or 'unknown'}).
+
+## Recent conversation context from parent:
+{context_block}
+
+## Focus for this fork:
+{body.prompt or '(continue from parent context)'}"""
+
+    # Create task
+    import re
+    title = f"Fork: {body.prompt[:80]}" if body.prompt else f"Fork from {agent_id[:8]}"
+    title = re.sub(r"\s+", " ", title).strip()
+
+    task = Task(
+        title=title,
+        description=fork_prompt,
+        project_name=agent.project,
+        model=agent.model,
+        effort=agent.effort,
+        priority=0,
+        skip_permissions=agent.skip_permissions,
+        permission_mode=agent.permission_mode or "auto",
+        use_worktree=True,
+        use_tmux=True,
+        status=TaskStatus.INBOX,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    asyncio.ensure_future(emit_task_update(
+        task.id, task.status.value, task.project_name or "",
+        title=task.title,
+    ))
+
+    # Dispatch: create agent in tmux
+    _check_project_capacity(db, task.project_name)
+    ad = getattr(request.app.state, "agent_dispatcher", None)
+
+    from routers.tasks import _dispatch_task_tmux
+    new_agent_id = await _dispatch_task_tmux(db, task, project, ad)
+    if not new_agent_id:
+        raise HTTPException(status_code=500, detail="Failed to create agent for fork")
+
+    from task_state import can_transition
+    if can_transition(task.status, TaskStatus.EXECUTING):
+        db.query(Task).filter(Task.id == task.id).update({
+            "status": TaskStatus.EXECUTING,
+            "agent_id": new_agent_id,
+            "started_at": _utcnow(),
+        }, synchronize_session="fetch")
+        db.commit()
+        db.refresh(task)
+    asyncio.ensure_future(emit_task_update(
+        task.id, task.status.value, task.project_name or "",
+        title=task.title, agent_id=new_agent_id,
+    ))
+
+    logger.info(
+        "Forked agent %s → task %s (agent %s)",
+        agent_id[:8], task.id, new_agent_id,
+    )
+    return {
+        "task_id": task.id,
+        "agent_id": new_agent_id,
+        "parent_agent_id": agent_id,
+    }
+
+
 @router.put("/api/agents/read-all")
 async def mark_all_agents_read(db: Session = Depends(get_db)):
     """Mark all agents as read (reset unread count for every agent)."""
@@ -2801,6 +2968,26 @@ async def update_agent(agent_id: str, request: Request, db: Session = Depends(ge
         if len(name) > 200:
             raise HTTPException(status_code=400, detail="Name too long (max 200)")
         agent.name = name
+    if "permission_mode" in body:
+        pm = body["permission_mode"]
+        if pm in ("auto", "off", "plan", None):
+            agent.permission_mode = pm
+            agent.skip_permissions = (pm == "auto")
+    if "model" in body:
+        new_model = body["model"]
+        if new_model and new_model not in VALID_MODELS:
+            raise HTTPException(status_code=400, detail=f"Invalid model: {new_model}")
+        if new_model and new_model != agent.model and agent.tmux_pane:
+            from agent_dispatcher import send_tmux_keys, send_tmux_message, verify_tmux_pane
+            if verify_tmux_pane(agent.tmux_pane):
+                import time
+                alias = _model_for_cli(new_model)
+                send_tmux_keys(agent.tmux_pane, ["Escape"], inter_key_delay=0.1)
+                time.sleep(0.3)
+                send_tmux_message(agent.tmux_pane, f"/model {alias}")
+                time.sleep(0.5)
+                send_tmux_keys(agent.tmux_pane, ["Enter"], inter_key_delay=0.1)
+        agent.model = new_model
     if "muted" in body:
         agent.muted = bool(body["muted"])
     if "deferred_to" in body:
@@ -2820,6 +3007,91 @@ async def update_agent(agent_id: str, request: Request, db: Session = Depends(ge
     # payload reflects the just-committed state.
     asyncio.ensure_future(emit_agent_update(agent.id, agent.status.value, agent.project))
     return agent
+
+
+@router.get("/api/agents/{agent_id}/in-flight")
+async def get_agent_in_flight(agent_id: str, db: Session = Depends(get_db)):
+    """List tool calls this agent has issued but not yet got a result for.
+
+    Powers the "N commands running" line at the bottom of the chat. The
+    parsed message stream can't answer this — jsonl_parser drops
+    tool_result blocks (jsonl_parser.py:550) once they've been matched, so
+    in-flight state is only recoverable from the raw session JSONL.
+
+    Only the tail is scanned: a tool call still awaiting its result is by
+    definition at the end of the transcript, and full reads of multi-MB
+    JSONLs on every chat poll would be wasteful.
+
+    Returns ``{"count": int, "running": [{tool_name, summary, tool_use_id}]}``,
+    oldest call first.
+    """
+    from jsonl_parser import format_tool_summary
+
+    empty = {"count": 0, "running": []}
+
+    agent = get_agent_or_404(db, agent_id)
+    if not agent.session_id:
+        return empty
+    project = db.get(Project, agent.project)
+    if not project:
+        return empty
+
+    from agent_dispatcher import _resolve_session_jsonl
+    jsonl_path = _resolve_session_jsonl(
+        agent.session_id, project.path, agent.worktree,
+    )
+    if not os.path.isfile(jsonl_path):
+        return empty
+
+    TAIL_BYTES = 400_000
+    try:
+        with open(jsonl_path, "r", encoding="utf-8", errors="replace") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - TAIL_BYTES))
+            if size > TAIL_BYTES:
+                f.readline()  # discard the partial first line
+            lines = f.readlines()
+    except OSError:
+        return empty
+
+    # tool_use_id → summary, in issue order. A matching tool_result removes
+    # the entry; whatever is left never came back.
+    pending: dict[str, dict] = {}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        content = (entry.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use":
+                tid = block.get("id", "")
+                if not tid:
+                    continue
+                name = block.get("name", "")
+                summary = format_tool_summary(name, block.get("input", {}) or {})
+                # Strip the "> `" markdown prefix format_tool_summary adds —
+                # this is a status line, not a chat bubble.
+                if summary:
+                    summary = summary.lstrip("> ").replace("`", "")
+                pending[tid] = {
+                    "tool_use_id": tid,
+                    "tool_name": name,
+                    "summary": summary or name,
+                }
+            elif btype == "tool_result":
+                pending.pop(block.get("tool_use_id", ""), None)
+
+    running = list(pending.values())
+    return {"count": len(running), "running": running}
 
 
 @router.get("/api/agents/{agent_id}/display/sent", response_model=SentDisplayResponse)
@@ -3122,6 +3394,44 @@ async def send_agent_message(
                     agent.tmux_pane = None
                 db.commit()
                 has_tmux = False
+
+    # --- btw: mid-turn injection — bypass queue, send directly to tmux ---
+    if body.btw:
+        if not has_tmux:
+            raise HTTPException(status_code=400, detail="No tmux pane available for btw injection")
+        if agent.status != AgentStatus.EXECUTING:
+            raise HTTPException(status_code=400, detail="btw only works while agent is executing")
+
+        from agent_dispatcher import send_btw_tmux
+        msg_id = _allocate_message_id()
+        ok = send_btw_tmux(agent.tmux_pane, body.content)
+        if not ok:
+            raise HTTPException(status_code=500, detail="Failed to inject btw message via tmux")
+
+        ad = getattr(request.app.state, "agent_dispatcher", None)
+        project = db.get(Project, agent.project)
+
+        entry = {
+            "id": msg_id,
+            "role": "USER",
+            "content": body.content,
+            "source": "btw",
+            "status": "queued",
+            "created_at": _utcnow().isoformat(),
+            "scheduled_at": None,
+            "metadata": {"btw": True},
+        }
+
+        from display_writer import pre_sent_create
+        from websocket import emit_pre_sent_created
+        pre_sent_create(agent.id, entry)
+        asyncio.ensure_future(emit_pre_sent_created(agent.id, msg_id))
+
+        if ad:
+            ad._promote_pre_sent_to_sent(db, agent, entry)
+
+        logger.info("btw message %s injected for agent %s", msg_id[:8], agent.id[:8])
+        return _synthetic_message_out(agent.id, entry)
 
     # Build the pre-sent entry.
     project = db.get(Project, agent.project)

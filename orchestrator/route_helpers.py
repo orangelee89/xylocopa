@@ -200,7 +200,7 @@ def create_tmux_claude_session(
     # AHIVE_AGENT_ID alias) for hooks, and disable prompt suggestions so
     # tmux send-keys Enter always reaches onSubmit (avoids autocomplete
     # intercepting Enter).
-    env_setup = "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT XYLOCOPA_MANAGED AGENTHIVE_MANAGED CLAUDE_CODE_OAUTH_TOKEN"
+    env_setup = "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT XYLOCOPA_MANAGED AGENTHIVE_MANAGED"
     env_setup += " && export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false"
     # Suppress CC's "Resume from summary?" interactive menu on resume of old/large
     # sessions. The menu's default ("1. Resume from summary") triggers /compact, and

@@ -87,6 +87,7 @@ class Task(Base):
     model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     effort: Mapped[str | None] = mapped_column(String(10), nullable=True)
     skip_permissions: Mapped[bool] = mapped_column(Boolean, default=True)
+    permission_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     sync_mode: Mapped[bool] = mapped_column(Boolean, default=False)
     use_worktree: Mapped[bool] = mapped_column(Boolean, default=True)
     use_tmux: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -135,6 +136,7 @@ class Agent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     timeout_seconds: Mapped[int] = mapped_column(Integer, default=1800)
     skip_permissions: Mapped[bool] = mapped_column(Boolean, default=True)
+    permission_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     muted: Mapped[bool] = mapped_column(Boolean, default=False)
     deferred_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     parent_id: Mapped[str | None] = mapped_column(
@@ -149,6 +151,10 @@ class Agent(Base):
     generating_msg_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     has_pending_suggestions: Mapped[bool] = mapped_column(Boolean, default=False)
     insight_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Status doc this agent last wrote to. Sessions in the same project can
+    # track into different files, so the choice is remembered per agent and
+    # only falls back to the project default when unset.
+    status_doc_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     # JSONL sync pointer — persisted so restart resumes where the last
     # sync stopped, instead of re-traversing the entire file (which
@@ -237,6 +243,10 @@ class Project(Base):
     archived: Mapped[bool] = mapped_column(default=False)
     auto_progress_summary: Mapped[bool] = mapped_column(Boolean, default=False)
     ai_insights: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Last status-doc path used in this project, project-relative. Seeds the
+    # Stop dialog so the path only has to be picked once per project instead
+    # of on every stop; each stop can still override it.
+    status_doc_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     emoji: Mapped[str | None] = mapped_column(String(16), nullable=True)
     resume_emoji: Mapped[str | None] = mapped_column(String(16), nullable=True)
     resume_hint: Mapped[str | None] = mapped_column(String(80), nullable=True)

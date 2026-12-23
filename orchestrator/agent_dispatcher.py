@@ -764,7 +764,9 @@ _DAILY_SUMMARY_MAX_CONTEXT = 500_000  # chars — stay well within Claude contex
 _DAILY_SUMMARY_MAX_MSG = 4000  # per-message truncation (tool outputs can be huge)
 
 
-def _gather_daily_session_context(db, project_name: str, target_date=None) -> str:
+def _gather_daily_session_context(db, project_name: str, target_date=None,
+                                  start_dt=None, end_dt=None,
+                                  tz_offset_min: int = 0) -> str:
     """Gather all non-subagent agent sessions with messages for a project on a given day.
 
     Two-pass strategy:
@@ -773,14 +775,32 @@ def _gather_daily_session_context(db, project_name: str, target_date=None) -> st
       Pass 2 — distribute remaining budget to expand sessions with full
                conversation history.
 
+    *start_dt* / *end_dt* (tz-aware UTC instants, end exclusive) override
+    *target_date* and select an arbitrary window. The work-log endpoint passes
+    them so "today" means the caller's local day rather than a UTC one — the
+    two can differ by most of a day for users west of UTC.
+
+    *tz_offset_min* is JS ``getTimezoneOffset()`` (minutes to ADD to local
+    time to reach UTC; 420 for PDT). Message timestamps are stored in UTC, so
+    without this the clock times in each header — which the summariser copies
+    straight into the log — are hours off from the wall clock the user
+    actually worked against.
+
     Returns a formatted string of session blocks, or empty string if no sessions.
     """
     from models import Agent, Message
 
-    if target_date is None:
-        target_date = datetime.now(timezone.utc).date()
-    day_start = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
-    day_end = day_start + timedelta(days=1)
+    if start_dt is not None and end_dt is not None:
+        day_start, day_end = start_dt, end_dt
+    else:
+        if target_date is None:
+            target_date = datetime.now(timezone.utc).date()
+        day_start = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
+        day_end = day_start + timedelta(days=1)
+    # Multi-day windows need the date on each conversation header, otherwise a
+    # bare "[09:15–11:42]" is ambiguous across the range.
+    _multi_day = (day_end - day_start) > timedelta(days=1)
+    _t_fmt = "%m-%d %H:%M" if _multi_day else "%H:%M"
 
     # Find non-subagent agents for this project that had messages on target_date
     agent_ids_with_msgs = (
@@ -819,8 +839,9 @@ def _gather_daily_session_context(db, project_name: str, target_date=None) -> st
         )
 
         # Time range from messages (more accurate than agent.created_at)
-        t_start = messages[0].created_at.strftime("%H:%M") if messages else "?"
-        t_end = messages[-1].created_at.strftime("%H:%M") if messages else "?"
+        _shift = timedelta(minutes=tz_offset_min)
+        t_start = (messages[0].created_at - _shift).strftime(_t_fmt) if messages else "?"
+        t_end = (messages[-1].created_at - _shift).strftime(_t_fmt) if messages else "?"
 
         header_parts = [f"### Conversation [{t_start}–{t_end}]: {label}"]
         if agent.task_id:
@@ -1452,6 +1473,59 @@ def send_tmux_message(pane_id: str, text: str) -> bool:
         return True
     except (_sp.TimeoutExpired, FileNotFoundError, OSError) as e:
         logger.warning("tmux send failed: %s", e)
+        return False
+
+
+def send_btw_tmux(pane_id: str, text: str) -> bool:
+    """Inject a btw message into a tmux pane mid-turn.
+
+    Unlike send_tmux_message, this does NOT send End/C-u first — during
+    EXECUTING the TUI input is empty and those keys would confuse the
+    Ink renderer. Just types the text and presses Enter, mimicking what
+    a user does when they type btw in the CLI.
+    """
+    import time
+
+    try:
+        is_short = len(text) < 200 and "\n" not in text
+
+        if is_short:
+            r = _sp.run(
+                ["tmux", "send-keys", "-t", pane_id, "-l", "--", text],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                logger.warning("btw send-keys -l failed: %s", r.stderr)
+                return False
+            time.sleep(0.05)
+        else:
+            r = _sp.run(
+                ["tmux", "load-buffer", "-"],
+                input=text, capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                logger.warning("btw load-buffer failed: %s", r.stderr)
+                return False
+            r = _sp.run(
+                ["tmux", "paste-buffer", "-t", pane_id, "-p"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode != 0:
+                logger.warning("btw paste-buffer failed: %s", r.stderr)
+                return False
+            time.sleep(0.15)
+
+        r = _sp.run(
+            ["tmux", "send-keys", "-t", pane_id, "Enter"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode != 0:
+            logger.warning("btw send-keys Enter failed: %s", r.stderr)
+            return False
+
+        return True
+    except (_sp.TimeoutExpired, FileNotFoundError, OSError) as e:
+        logger.warning("btw tmux send failed: %s", e)
         return False
 
 

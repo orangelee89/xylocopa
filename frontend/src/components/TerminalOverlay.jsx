@@ -54,6 +54,31 @@ const KEYS = [
   { label: "→", seq: "\x1b[C" },
 ];
 
+// Desktop copy. The async clipboard API is the real path here (the app is
+// served over HTTPS, so it's a secure context), but it still rejects when the
+// permission is denied or the document isn't focused; execCommand on a
+// throwaway textarea has none of those preconditions and we're inside a
+// genuine keydown gesture, which is the only thing it needs.
+async function writeClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:-9999px;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export default function TerminalOverlay({ agentId, agentName, onClose }) {
   const { authReady, authDisabled, refresh: refreshAuth } = useAuth();
   const useTicket = authReady && !authDisabled;
@@ -73,6 +98,7 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
   const reconnectTimerRef = useRef(null);
   const pendingVisRef = useRef(false);
   const serverEndedRef = useRef(false);
+  const copiedTimerRef = useRef(null);
   // Ticket fetch bookkeeping: the in-flight flag keeps the visibility
   // handler from starting a second connect; the generation drops the result
   // of a fetch that a newer connect (or unmount) superseded.
@@ -81,6 +107,7 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
   const [status, setStatus] = useState("connecting");
   const [errMsg, setErrMsg] = useState("");
   const [ctrlArmed, setCtrlArmed] = useState(false);
+  const [copied, setCopied] = useState(false);
   // xterm theme follows the app palette; hot-swapped if it changes while open.
   const [termTheme, setTermTheme] = useState(getTerminalTheme);
 
@@ -98,6 +125,14 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
     ctrlArmedRef.current = on;
     setCtrlArmed(on);
   };
+
+  // A canvas gives no visual sign that anything was put on the clipboard, so
+  // the header says so for a moment.
+  const flashCopied = useCallback(() => {
+    setCopied(true);
+    clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopied(false), 1200);
+  }, []);
 
   // Fit terminal to container and propagate the new grid to the PTY
   const doFit = useCallback(() => {
@@ -282,6 +317,30 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
       fit.fit();
     } catch {}
 
+    // xterm paints the buffer into a canvas, so a drag-selection produces no
+    // DOM range — the selection only exists inside xterm and the browser's
+    // own copy command has nothing to pick up. Intercept the shortcut and
+    // hand xterm's selection to the clipboard ourselves.
+    // Plain Ctrl+C stays untouched on purpose: in a terminal that is SIGINT,
+    // not copy, which is why the non-Mac binding carries Shift.
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== "keydown") return true;
+      if (e.key !== "c" && e.key !== "C") return true;
+      const copyCombo = e.metaKey
+        ? !e.ctrlKey && !e.altKey
+        : e.ctrlKey && e.shiftKey && !e.altKey;
+      if (!copyCombo || !term.hasSelection()) return true;
+      const selection = term.getSelection();
+      if (!selection) return true;
+      e.preventDefault();
+      writeClipboard(selection).then((ok) => {
+        if (ok && !unmountedRef.current) flashCopied();
+        // The execCommand fallback briefly focuses its own textarea
+        term.focus();
+      });
+      return false;
+    });
+
     term.onData((d) => {
       let out = d;
       if (ctrlArmedRef.current) {
@@ -360,6 +419,7 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
       document.removeEventListener("visibilitychange", onVis);
       clearInterval(keepalive);
       clearTimeout(reconnectTimerRef.current);
+      clearTimeout(copiedTimerRef.current);
       vv?.removeEventListener("resize", onVV);
       vv?.removeEventListener("scroll", onVV);
       ro.disconnect();
@@ -370,7 +430,7 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
       term.dispose();
       termRef.current = null;
     };
-  }, [connect, doFit, sendInput]);
+  }, [connect, doFit, flashCopied, sendInput]);
 
   const handleKeyButton = (key) => {
     if (key.ctrl) {
@@ -431,6 +491,11 @@ export default function TerminalOverlay({ agentId, agentName, onClose }) {
             tmux · {meta.label}
           </div>
         </div>
+        {copied && (
+          <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-accent-90 text-accent-ink shrink-0">
+            Copied
+          </span>
+        )}
         <div className="text-[10px] text-faint pr-1 text-right shrink-0">
           close = detach only
         </div>

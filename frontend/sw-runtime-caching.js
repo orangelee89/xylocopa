@@ -50,21 +50,22 @@ export const runtimeCaching = [
       cacheableResponse: { statuses: [0, 200] },
     },
   },
-  // Thumbnails — cached aggressively (small files, rarely change). The
+  // Thumbnails — revalidate in background so updated images show fresh. The
   // pattern allows a query: legacy video posters are `….mp4.thumb.jpg?token=…`.
+  // (Local change: upstream uses CacheFirst here.)
   {
     urlPattern: /\.thumb\.jpg(?:\?|$)/,
-    handler: 'CacheFirst',
+    handler: 'StaleWhileRevalidate',
     options: {
       cacheName: 'thumbnail-cache',
       expiration: { maxEntries: 200, maxAgeSeconds: 7 * 24 * 60 * 60 },
       plugins: [thumbnailCacheKeyPlugin],
     },
   },
-  // Image thumbnails — cached aggressively (small JPEG, rarely change)
+  // Image thumbnails — revalidate in background (local change, see above)
   {
     urlPattern: /\/api\/thumbs\//,
-    handler: 'CacheFirst',
+    handler: 'StaleWhileRevalidate',
     options: {
       cacheName: 'thumbnail-cache',
       expiration: { maxEntries: 500, maxAgeSeconds: 7 * 24 * 60 * 60 },

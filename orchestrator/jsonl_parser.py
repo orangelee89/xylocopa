@@ -675,22 +675,35 @@ def parse_session_turns_from_lines(
             # Skip subagent messages
             if entry.get("parent_tool_use_id"):
                 continue
+            # API errors → system message. MUST come before the
+            # model="<synthetic>" skip below: CC stamps error entries with
+            # that same sentinel, so the skip was swallowing every API error
+            # (safeguard blocks, invalid_request, 5xx, stalled streams). The
+            # UI showed nothing and — because no stop signal reached
+            # sync_engine — the agent sat in EXECUTING forever. Rate limits
+            # keep their own kind; everything else is "api_error".
+            if entry.get("isApiErrorMessage"):
+                flush_all()
+                _err_texts = [
+                    b.get("text", "") for b in msg.get("content", [])
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                _is_rate_limit = entry.get("error") == "rate_limit"
+                _err_display = " ".join(t.strip() for t in _err_texts if t.strip()) or (
+                    "Rate limit reached" if _is_rate_limit else "API error"
+                )
+                turns.append((
+                    "system", _err_display, None, entry_uuid,
+                    "rate_limit" if _is_rate_limit else "api_error",
+                    entry_ts,
+                ))
+                continue
             # Skip CC's internal bootstrap synthetic ack
             # ("No response requested." paired with isMeta user
             # "Continue from where you left off."). model="<synthetic>"
             # is CC's sentinel — the meta user is already dropped by
             # is_hidden_meta_entry above, this drops the matching ack.
             if msg.get("model") == "<synthetic>":
-                continue
-            # Rate limit error → system message with kind="rate_limit"
-            if entry.get("isApiErrorMessage") and entry.get("error") == "rate_limit":
-                flush_all()
-                _rl_texts = [
-                    b.get("text", "") for b in msg.get("content", [])
-                    if isinstance(b, dict) and b.get("type") == "text"
-                ]
-                _rl_display = " ".join(t.strip() for t in _rl_texts if t.strip()) or "Rate limit reached"
-                turns.append(("system", _rl_display, None, entry_uuid, "rate_limit", entry_ts))
                 continue
             for block in msg.get("content", []):
                 if not isinstance(block, dict):

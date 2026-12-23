@@ -34,6 +34,7 @@ def build_task(
         effort=payload.effort,
         priority=payload.priority,
         skip_permissions=payload.skip_permissions,
+        permission_mode=getattr(payload, "permission_mode", None),
         sync_mode=payload.sync_mode,
         use_worktree=payload.use_worktree,
         use_tmux=payload.use_tmux,

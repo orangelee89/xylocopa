@@ -1139,7 +1139,10 @@ async def sync_import_new_turns(ad, ctx: SyncContext):
                     _saw_stop_hook = True
                 elif _k == "interrupt":
                     _saw_interrupt = True
-                elif _k == "rate_limit":
+                elif _k in ("rate_limit", "api_error"):
+                    # Any API error ends the turn the same way a rate limit
+                    # does — CC has stopped generating and is waiting on the
+                    # user. Without this the agent stays EXECUTING forever.
                     _saw_rate_limit = True
 
         # Status inference from accumulated signals — sync_engine is the
